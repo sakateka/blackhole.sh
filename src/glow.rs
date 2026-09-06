@@ -600,6 +600,10 @@ pub(crate) const FAST_SUB_OFFSETS: [f64; FAST_SUBDIV] =
 /// the reference path; non-zero values drop whole low-energy spatial bins
 /// whose contribution cannot normally change a terminal pixel.
 pub(crate) const FAST_BIN_LOD_MIN: f32 = 1.0e-8;
+/// Experimental temporal froxel update. Dense funnel volumes update one
+/// interleaved set of spatial bins per frame; small fast-glow lists retain
+/// the exact per-frame path so ordinary stars and focused tests are unchanged.
+pub(crate) const FAST_TEMPORAL_PHASES: u32 = 8;
 /// the cube's centre: the bin index of the coordinate origin
 pub(crate) const BIN_C: isize = (BIN_N as isize) / 2;
 
@@ -1154,6 +1158,7 @@ pub(crate) struct GlowCache {
     /// Sparse glow pixels are dynamic too, but do not belong in the trace mask.
     pub(crate) mask: Vec<bool>,
     pub(crate) grid_len: usize,
+    pub(crate) fast_temporal_phase: u32,
 }
 
 impl GlowCache {
@@ -1220,6 +1225,7 @@ pub(crate) fn deposit_glow_chunk(
 
     let params_storage: Vec<GlowParams> = glows.iter().map(GlowParams::new).collect();
     let params: &[GlowParams] = &params_storage;
+    let temporal_volume = params.iter().filter(|gl| gl.fast).count() >= 16;
     let exp_t = FAST_EXP_LUT.get_or_init(build_fast_exp_lut);
     let mut changed_fast_mask = 0u64;
     let mut current_param_keys = Vec::with_capacity(params.len());
@@ -1326,11 +1332,11 @@ pub(crate) fn deposit_glow_chunk(
             };
             let slot_i = slot as usize;
             let new_slot = cache.fast_masks[slot_i] == 0 && cache.bin_fast[slot_i].exact == 0;
-            if new_slot
-                || cache.fast_masks[slot_i] != fast_mask
-                || (fast_mask & changed_fast_mask) != 0
-            {
-                cache.fast_masks[slot_i] = fast_mask;
+            let mask_changed = cache.fast_masks[slot_i] != fast_mask;
+            let moving = (fast_mask & changed_fast_mask) != 0;
+            let scheduled =
+                !temporal_volume || bin % FAST_TEMPORAL_PHASES == cache.fast_temporal_phase;
+            if new_slot || mask_changed || (moving && scheduled) {
                 dirty_bins.push(bin);
                 dirty_slots.push(slot_i as u32);
             } else {
@@ -1377,6 +1383,7 @@ pub(crate) fn deposit_glow_chunk(
                     );
                 }
                 cache.bin_fast[slot] = field;
+                cache.fast_masks[slot] = cache.bin_glows[bin as usize] & !field.exact;
             }
         }
         cache.dirty_bins = dirty_bins;
@@ -1514,6 +1521,7 @@ pub(crate) fn deposit_glow_chunk(
         cache.active_bins.clear();
     }
     cache.fast_param_keys = current_param_keys;
+    cache.fast_temporal_phase = (cache.fast_temporal_phase + 1) % FAST_TEMPORAL_PHASES;
 }
 
 /// Lay the frame's glows over the cached geometry. Previous glow pixels are
