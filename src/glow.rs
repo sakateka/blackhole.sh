@@ -607,6 +607,24 @@ pub(crate) const FAST_TEMPORAL_PHASES: u32 = 8;
 /// the cube's centre: the bin index of the coordinate origin
 pub(crate) const BIN_C: isize = (BIN_N as isize) / 2;
 
+/// Spread temporal updates through all three volume axes. The original
+/// `bin % phases` selected x-aligned slabs because x is the low-order bin
+/// coordinate; after lensing those coherent slabs showed up as clumps
+/// stepping forwards and backwards. For eight phases the low Morton bits
+/// assign every cell in a 2x2x2 neighbourhood to a different frame.
+#[inline]
+pub(crate) fn fast_temporal_slot(bin: u32) -> u32 {
+    let b = bin as usize;
+    let x = b % BIN_N;
+    let y = (b / BIN_N) % BIN_N;
+    let z = b / (BIN_N * BIN_N);
+    match FAST_TEMPORAL_PHASES {
+        2 => ((x ^ y ^ z) & 1) as u32,
+        4 => (((x ^ z) & 1) | (((y ^ z) & 1) << 1)) as u32,
+        _ => ((x & 1) | ((y & 1) << 1) | ((z & 1) << 2)) as u32 % FAST_TEMPORAL_PHASES,
+    }
+}
+
 /// The bin a segment's midpoint falls in, clamped to the cube's edge.
 pub(crate) fn bin_of(s: &Seg) -> usize {
     let c = |m: f32| ((((m as f64) / BIN_W).floor() as isize) + BIN_C).clamp(0, BIN_N as isize - 1);
@@ -1335,7 +1353,7 @@ pub(crate) fn deposit_glow_chunk(
             let mask_changed = cache.fast_masks[slot_i] != fast_mask;
             let moving = (fast_mask & changed_fast_mask) != 0;
             let scheduled =
-                !temporal_volume || bin % FAST_TEMPORAL_PHASES == cache.fast_temporal_phase;
+                !temporal_volume || fast_temporal_slot(bin) == cache.fast_temporal_phase;
             if new_slot || mask_changed || (moving && scheduled) {
                 dirty_bins.push(bin);
                 dirty_slots.push(slot_i as u32);
