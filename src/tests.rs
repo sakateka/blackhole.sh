@@ -214,6 +214,19 @@ fn tone_table_stays_close_to_the_curve() {
 }
 
 #[test]
+fn dense_source_layout_keeps_exact_identity_past_64_glows() {
+    let layout = SourceLayout::new(8, 140);
+    assert_eq!(layout.exact_mask(), 0xff);
+    for i in 0..8 {
+        assert_eq!(layout.source_bit(i), 1u64 << i);
+    }
+
+    let fast_bits: std::collections::BTreeSet<_> = (8..148).map(|i| layout.source_bit(i)).collect();
+    assert!(fast_bits.len() < 56, "dense sources were not grouped");
+    assert!(fast_bits.iter().all(|bit| bit & 0xff == 0));
+}
+
+#[test]
 fn gaussian_segment_integral_matches_numerical_quadrature() {
     // covers: glow mid-segment, glow near an end of a segment much
     // longer than sig (the old table clamped its length axis at 6 sig
