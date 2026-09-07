@@ -25,7 +25,7 @@ const GLOW_SEG_HALF_MAX: f64 = 1.0;
 /// and the tail cutoff work on), the unit axis `u`, the length `dl` and the
 /// midpoint's squared radius `r2` for the cheap radial pre-reject, the
 /// transmittance that was in effect when it was traced, and the pixel it
-/// belongs to. `sub` is the 4x4x4 fast-field cell, filled after binning, so
+/// belongs to. `sub` is the 2x4x4 fast-field cell, filled after binning, so
 /// the per-frame replay does not redo three coordinate divisions. Everything
 /// a glow needs about the segment is already here, so
 /// the hot deposition loop is pure arithmetic: no square root, no division,
@@ -538,10 +538,13 @@ pub(crate) fn fast_subcell(s: &Seg, b: usize) -> usize {
     let lo_x = (bx as isize - BIN_C) as f64 * BIN_W;
     let lo_y = (by as isize - BIN_C) as f64 * BIN_W;
     let lo_z = (bz as isize - BIN_C) as f64 * BIN_W;
-    let ix = (((s.m[0] as f64 - lo_x) / BIN_W * FAST_SUBDIV as f64) as usize).min(FAST_SUBDIV - 1);
-    let iy = (((s.m[1] as f64 - lo_y) / BIN_W * FAST_SUBDIV as f64) as usize).min(FAST_SUBDIV - 1);
-    let iz = (((s.m[2] as f64 - lo_z) / BIN_W * FAST_SUBDIV as f64) as usize).min(FAST_SUBDIV - 1);
-    ix + FAST_SUBDIV * iy + FAST_SUBDIV * FAST_SUBDIV * iz
+    let ix =
+        (((s.m[0] as f64 - lo_x) / BIN_W * FAST_SUBDIV_X as f64) as usize).min(FAST_SUBDIV_X - 1);
+    let iy =
+        (((s.m[1] as f64 - lo_y) / BIN_W * FAST_SUBDIV_Y as f64) as usize).min(FAST_SUBDIV_Y - 1);
+    let iz =
+        (((s.m[2] as f64 - lo_z) / BIN_W * FAST_SUBDIV_Z as f64) as usize).min(FAST_SUBDIV_Z - 1);
+    ix + FAST_SUBDIV_X * iy + FAST_SUBDIV_X * FAST_SUBDIV_Y * iz
 }
 
 /// Split active bins by segment count rather than by bin count. Photon-sphere
@@ -584,17 +587,17 @@ pub(crate) fn split_bin_work(
 /// it instead of all of them.
 pub(crate) const BIN_N: usize = 75;
 pub(crate) const BIN_W: f64 = 1.2;
-/// Fast funnel fields are sampled on a small sub-grid inside each spatial bin.
-/// Four samples per axis keep the broad tidal glow smooth without evaluating
-/// one Gaussian for every traced segment.
-pub(crate) const FAST_SUBDIV: usize = 4;
-pub(crate) const FAST_SUBCELLS: usize = FAST_SUBDIV * FAST_SUBDIV * FAST_SUBDIV;
-pub(crate) const FAST_SUB_BITS: u32 = 6;
+/// Fast funnel fields keep reference resolution across the screen and use
+/// half as many depth samples along the camera axis.
+pub(crate) const FAST_SUBDIV_X: usize = 2;
+pub(crate) const FAST_SUBDIV_Y: usize = 4;
+pub(crate) const FAST_SUBDIV_Z: usize = 4;
+pub(crate) const FAST_SUBCELLS: usize = FAST_SUBDIV_X * FAST_SUBDIV_Y * FAST_SUBDIV_Z;
+pub(crate) const FAST_SUB_BITS: u32 = 5;
 pub(crate) const FAST_SUB_MASK: u32 = (1 << FAST_SUB_BITS) - 1;
-/// Midpoints of the four scalar subcells on one bin axis. Keeping these tiny
-/// offsets in read-only data removes three multiplies and the temporary
-/// sample vector from every source/subcell evaluation.
-pub(crate) const FAST_SUB_OFFSETS: [f64; FAST_SUBDIV] =
+/// Midpoints of the scalar subcells on each bin axis.
+pub(crate) const FAST_SUB_OFFSETS_X: [f64; FAST_SUBDIV_X] = [BIN_W * 0.25, BIN_W * 0.75];
+pub(crate) const FAST_SUB_OFFSETS_YZ: [f64; FAST_SUBDIV_Y] =
     [BIN_W * 0.125, BIN_W * 0.375, BIN_W * 0.625, BIN_W * 0.875];
 /// Importance threshold for the adaptive fast-field LOD experiment. Zero is
 /// the reference path; non-zero values drop whole low-energy spatial bins
@@ -870,7 +873,7 @@ where
 
 #[derive(Clone, Copy)]
 pub(crate) struct FastSeg {
-    /// Upper bits are the output pixel, low six bits the 4x4x4 subcell.
+    /// Upper bits are the output pixel, low five bits the 2x4x4 subcell.
     /// Packing makes the hot sparse record 8 bytes instead of 12.
     pub(crate) px_sub: u32,
     pub(crate) weight: f32,
@@ -896,7 +899,7 @@ impl FastBin {
 }
 
 /// Apply one sparse matrix row's change directly to the persistent output
-/// accumulator. `FastBin::field` is the 64-wide sampled source vector and the
+/// accumulator. `FastBin::field` is the 32-wide sampled source vector and the
 /// packed `FastSeg` arena is the row's non-zero `(pixel, subcell)` entries.
 /// Rejected experiment (kept as a note): replaying runs of equal pixels with
 /// one register accumulator per run turned out SLOWER than the flat
@@ -1027,12 +1030,12 @@ pub(crate) fn build_fast_bin(bin: u32, mask: u64, params: &[GlowParams], exp_t: 
         let gx = gl.p[0] - lo[0];
         let gy = gl.p[1] - lo[1];
         let gz = gl.p[2] - lo[2];
-        for (z, &z_offset) in FAST_SUB_OFFSETS.iter().enumerate() {
+        for (z, &z_offset) in FAST_SUB_OFFSETS_YZ.iter().enumerate() {
             let dz = gz - z_offset;
-            for (y, &y_offset) in FAST_SUB_OFFSETS.iter().enumerate() {
+            for (y, &y_offset) in FAST_SUB_OFFSETS_YZ.iter().enumerate() {
                 let dy = gy - y_offset;
-                let base = FAST_SUBDIV * y + FAST_SUBDIV * FAST_SUBDIV * z;
-                for (x, &x_offset) in FAST_SUB_OFFSETS.iter().enumerate() {
+                let base = FAST_SUBDIV_X * y + FAST_SUBDIV_X * FAST_SUBDIV_Y * z;
+                for (x, &x_offset) in FAST_SUB_OFFSETS_X.iter().enumerate() {
                     let dx = gx - x_offset;
                     let dm2 = dx * dx + dy * dy + dz * dz;
                     if dm2 <= gl.reach2 {
@@ -1167,8 +1170,8 @@ impl GlowCache {
 /// the machine's CPU count.
 pub(crate) const GLOW_BUF_BUDGET: usize = 32 * 1024 * 1024;
 /// Bound persistent fast-field slots so temporal coherence cannot turn a
-/// long-running orbit into an unbounded cache. A slot is 272 bytes at the
-/// current 4x4x4 sampling, so this is about 34 MiB plus the index table.
+/// long-running orbit into an unbounded cache. A slot is 144 bytes at the
+/// current 2x4x4 sampling, so this is about 18 MiB plus the index table.
 pub(crate) const FAST_FIELD_CACHE_MAX: usize = 131_072;
 
 /// Lay the frame's glows over the cached geometry. Parallel workers retain
