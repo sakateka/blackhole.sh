@@ -1,3 +1,7 @@
 *.txt
 *.png
 target/
+/.claude/
+/.codex/
+/.opencode/
+/.pi/

@@ -1,2 +1,5 @@
+[alias]
+agents = "run --quiet --bin repo-agents --"
+
 [build]
 rustflags = ["-C", "target-cpu=x86-64-v2"]
