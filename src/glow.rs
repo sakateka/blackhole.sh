@@ -603,8 +603,46 @@ pub(crate) const FAST_SUB_OFFSETS_YZ: [f64; FAST_SUBDIV_Y] =
 /// the reference path; non-zero values drop whole low-energy spatial bins
 /// whose contribution cannot normally change a terminal pixel.
 pub(crate) const FAST_BIN_LOD_MIN: f32 = 1.0e-8;
+/// Experimental temporal froxel update. Dense funnel volumes update one
+/// interleaved set of spatial bins per frame; small fast-glow lists retain
+/// the exact per-frame path so ordinary stars and focused tests are unchanged.
+pub(crate) const FAST_TEMPORAL_PHASES: u32 = 4;
 /// the cube's centre: the bin index of the coordinate origin
 pub(crate) const BIN_C: isize = (BIN_N as isize) / 2;
+
+/// Spread temporal updates through all three volume axes. The original
+/// `bin % phases` selected x-aligned slabs because x is the low-order bin
+/// coordinate; after lensing those coherent slabs showed up as clumps
+/// stepping forwards and backwards. For eight phases the low Morton bits
+/// assign every cell in a 2x2x2 neighbourhood to a different frame.
+#[inline]
+pub(crate) fn fast_temporal_slot(bin: u32) -> u32 {
+    let b = bin as usize;
+    let x = b % BIN_N;
+    let y = (b / BIN_N) % BIN_N;
+    let z = b / (BIN_N * BIN_N);
+    match FAST_TEMPORAL_PHASES {
+        2 => ((x ^ y ^ z) & 1) as u32,
+        4 => (((x ^ z) & 1) | (((y ^ z) & 1) << 1)) as u32,
+        _ => ((x & 1) | ((y & 1) << 1) | ((z & 1) << 2)) as u32 % FAST_TEMPORAL_PHASES,
+    }
+}
+
+/// Motion close to the photon sphere is strongly magnified on screen. Keep
+/// that small central volume current every frame; interleave the much larger
+/// outer ribbon where one-bin latency is visually far less noticeable.
+#[inline]
+pub(crate) fn fast_temporal_scheduled(bin: u32, phase: u32) -> bool {
+    let b = bin as usize;
+    let x = b % BIN_N;
+    let y = (b / BIN_N) % BIN_N;
+    let z = b / (BIN_N * BIN_N);
+    let cx = x as isize - BIN_C;
+    let cy = y as isize - BIN_C;
+    let cz = z as isize - BIN_C;
+    let inner = cx * cx + cy * cy + cz * cz <= 25;
+    inner || fast_temporal_slot(bin) == phase
+}
 
 /// The bin a segment's midpoint falls in, clamped to the cube's edge.
 pub(crate) fn bin_of(s: &Seg) -> usize {
@@ -993,21 +1031,53 @@ pub(crate) fn fast_source_key(gl: &GlowParams) -> u64 {
     key
 }
 
-#[inline]
-pub(crate) fn exact_glow_mask(mask: u64, params: &[GlowParams]) -> u64 {
-    let mut exact = 0;
-    let mut bits = mask;
-    while bits != 0 {
-        let i = bits.trailing_zeros() as usize;
-        bits &= bits - 1;
-        if !params[i].fast {
-            exact |= 1u64 << i;
-        }
-    }
-    exact
+#[derive(Clone, Copy)]
+pub(crate) struct SourceLayout {
+    exact: usize,
+    fast_group_size: usize,
 }
 
-pub(crate) fn build_fast_bin(bin: u32, mask: u64, params: &[GlowParams], exp_t: &[f32]) -> FastBin {
+impl SourceLayout {
+    pub(crate) fn new(exact: usize, fast: usize) -> SourceLayout {
+        let available = u64::BITS as usize - exact;
+        let fast_group_size = if fast == 0 {
+            1
+        } else {
+            fast.div_ceil(available.max(1))
+        };
+        SourceLayout {
+            exact,
+            fast_group_size,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn source_bit(self, index: usize) -> u64 {
+        let bit = if index < self.exact {
+            index
+        } else {
+            self.exact + (index - self.exact) / self.fast_group_size
+        };
+        1u64 << bit
+    }
+
+    #[inline]
+    pub(crate) fn exact_mask(self) -> u64 {
+        if self.exact == u64::BITS as usize {
+            u64::MAX
+        } else {
+            (1u64 << self.exact) - 1
+        }
+    }
+}
+
+pub(crate) fn build_fast_bin(
+    bin: u32,
+    mask: u64,
+    params: &[GlowParams],
+    layout: SourceLayout,
+    exp_t: &[f32],
+) -> FastBin {
     let b = bin as usize;
     let bx = b % BIN_N;
     let by = (b / BIN_N) % BIN_N;
@@ -1022,25 +1092,29 @@ pub(crate) fn build_fast_bin(bin: u32, mask: u64, params: &[GlowParams], exp_t: 
     while bits != 0 {
         let i = bits.trailing_zeros() as usize;
         bits &= bits - 1;
-        let gl = &params[i];
-        if !gl.fast {
+        if i < layout.exact {
             out.exact |= 1u64 << i;
             continue;
         }
-        let gx = gl.p[0] - lo[0];
-        let gy = gl.p[1] - lo[1];
-        let gz = gl.p[2] - lo[2];
-        for (z, &z_offset) in FAST_SUB_OFFSETS_YZ.iter().enumerate() {
-            let dz = gz - z_offset;
-            for (y, &y_offset) in FAST_SUB_OFFSETS_YZ.iter().enumerate() {
-                let dy = gy - y_offset;
-                let base = FAST_SUBDIV_X * y + FAST_SUBDIV_X * FAST_SUBDIV_Y * z;
-                for (x, &x_offset) in FAST_SUB_OFFSETS_X.iter().enumerate() {
-                    let dx = gx - x_offset;
-                    let dm2 = dx * dx + dy * dy + dz * dz;
-                    if dm2 <= gl.reach2 {
-                        let e = fast_exp_lut(dm2 * gl.inv2h, exp_t);
-                        out.field[base + x] += gl.c[0] as f32 * e;
+        let group = i - layout.exact;
+        let begin = layout.exact + group * layout.fast_group_size;
+        let end = (begin + layout.fast_group_size).min(params.len());
+        for gl in &params[begin..end] {
+            let gx = gl.p[0] - lo[0];
+            let gy = gl.p[1] - lo[1];
+            let gz = gl.p[2] - lo[2];
+            for (z, &z_offset) in FAST_SUB_OFFSETS_YZ.iter().enumerate() {
+                let dz = gz - z_offset;
+                for (y, &y_offset) in FAST_SUB_OFFSETS_YZ.iter().enumerate() {
+                    let dy = gy - y_offset;
+                    let base = FAST_SUBDIV_X * y + FAST_SUBDIV_X * FAST_SUBDIV_Y * z;
+                    for (x, &x_offset) in FAST_SUB_OFFSETS_X.iter().enumerate() {
+                        let dx = gx - x_offset;
+                        let dm2 = dx * dx + dy * dy + dz * dz;
+                        if dm2 <= gl.reach2 {
+                            let e = fast_exp_lut(dm2 * gl.inv2h, exp_t);
+                            out.field[base + x] += gl.c[0] as f32 * e;
+                        }
                     }
                 }
             }
@@ -1054,6 +1128,7 @@ pub(crate) fn build_fast_fields(
     active_bins: &[u32],
     bin_glows: &[u64],
     params: &[GlowParams],
+    layout: SourceLayout,
     exp_t: &[f32],
     fields: &mut [FastBin],
     par: bool,
@@ -1067,14 +1142,14 @@ pub(crate) fn build_fast_fields(
     let chunk = active_bins.len().div_ceil(workers).max(1);
     if workers == 1 {
         for (&bin, out) in active_bins.iter().zip(fields.iter_mut()) {
-            *out = build_fast_bin(bin, bin_glows[bin as usize], params, exp_t);
+            *out = build_fast_bin(bin, bin_glows[bin as usize], params, layout, exp_t);
         }
     } else {
         std::thread::scope(|scope| {
             for (bins, out) in active_bins.chunks(chunk).zip(fields.chunks_mut(chunk)) {
                 scope.spawn(move || {
                     for (&bin, dst) in bins.iter().zip(out.iter_mut()) {
-                        *dst = build_fast_bin(bin, bin_glows[bin as usize], params, exp_t);
+                        *dst = build_fast_bin(bin, bin_glows[bin as usize], params, layout, exp_t);
                     }
                 });
             }
@@ -1157,6 +1232,7 @@ pub(crate) struct GlowCache {
     /// Sparse glow pixels are dynamic too, but do not belong in the trace mask.
     pub(crate) mask: Vec<bool>,
     pub(crate) grid_len: usize,
+    pub(crate) fast_temporal_phase: u32,
 }
 
 impl GlowCache {
@@ -1193,7 +1269,6 @@ pub(crate) fn deposit_glow_chunk(
     nthreads: usize,
     delta_fast: bool,
 ) {
-    debug_assert!(glows.len() <= u64::BITS as usize);
     let bin_len = bin_off.len().saturating_sub(1);
     let same_bin_layout = cache.bin_glows.len() == bin_len;
     if !same_bin_layout {
@@ -1221,20 +1296,36 @@ pub(crate) fn deposit_glow_chunk(
         cache.bin_glows[bin as usize] = 0;
     }
 
-    let params_storage: Vec<GlowParams> = glows.iter().map(GlowParams::new).collect();
+    // Exact sources keep one bit each because the segment integrator needs
+    // their identity. Dense sources only need a dirty-generation bit: their
+    // scalar fields are additive, so several sources can safely share one.
+    // Keeping exact sources first preserves the direct bit -> parameter map.
+    let mut params_storage = Vec::with_capacity(glows.len());
+    params_storage.extend(glows.iter().filter(|gl| !gl.fast).map(GlowParams::new));
+    let exact_count = params_storage.len();
+    params_storage.extend(glows.iter().filter(|gl| gl.fast).map(GlowParams::new));
     let params: &[GlowParams] = &params_storage;
+    let fast_count = params.len() - exact_count;
+    let layout = SourceLayout::new(exact_count, fast_count);
+    let temporal_volume = fast_count >= 16;
     let exp_t = FAST_EXP_LUT.get_or_init(build_fast_exp_lut);
     let mut changed_fast_mask = 0u64;
     let mut current_param_keys = Vec::with_capacity(params.len());
+    let layout_changed = cache.fast_param_keys.len() != params.len();
     for (i, gl) in params.iter().enumerate() {
         let key = fast_source_key(gl);
-        if cache.fast_param_keys.get(i).copied() != Some(key) && gl.fast {
-            changed_fast_mask |= 1u64 << i;
+        if gl.fast && (layout_changed || cache.fast_param_keys.get(i).copied() != Some(key)) {
+            changed_fast_mask |= layout.source_bit(i);
         }
         current_param_keys.push(key);
     }
     for (i, gl) in params.iter().enumerate() {
-        mark_glow_bins(gl, 1u64 << i, &mut cache.bin_glows, &mut cache.active_bins);
+        mark_glow_bins(
+            gl,
+            layout.source_bit(i),
+            &mut cache.bin_glows,
+            &mut cache.active_bins,
+        );
     }
     // `mark_glow_bins` is deliberately conservative and also marks empty
     // bins. Removing those here keeps the work splitter focused on real
@@ -1316,7 +1407,7 @@ pub(crate) fn deposit_glow_chunk(
         for &bin in &cache.active_bins {
             let b = bin as usize;
             let mask = cache.bin_glows[b];
-            let exact = exact_glow_mask(mask, params);
+            let exact = mask & layout.exact_mask();
             let fast_mask = mask & !exact;
             let slot = if cache.bin_field[b] == u32::MAX {
                 let slot = cache.bin_fast.len() as u32;
@@ -1329,11 +1420,11 @@ pub(crate) fn deposit_glow_chunk(
             };
             let slot_i = slot as usize;
             let new_slot = cache.fast_masks[slot_i] == 0 && cache.bin_fast[slot_i].exact == 0;
-            if new_slot
-                || cache.fast_masks[slot_i] != fast_mask
-                || (fast_mask & changed_fast_mask) != 0
-            {
-                cache.fast_masks[slot_i] = fast_mask;
+            let mask_changed = cache.fast_masks[slot_i] != fast_mask;
+            let moving = (fast_mask & changed_fast_mask) != 0;
+            let scheduled =
+                !temporal_volume || fast_temporal_scheduled(bin, cache.fast_temporal_phase);
+            if new_slot || ((!temporal_volume || scheduled) && (mask_changed || moving)) {
                 dirty_bins.push(bin);
                 dirty_slots.push(slot_i as u32);
             } else {
@@ -1359,6 +1450,7 @@ pub(crate) fn deposit_glow_chunk(
                 &dirty_bins,
                 &cache.bin_glows,
                 params,
+                layout,
                 exp_t,
                 &mut dirty_fields[..n],
                 par,
@@ -1380,6 +1472,7 @@ pub(crate) fn deposit_glow_chunk(
                     );
                 }
                 cache.bin_fast[slot] = field;
+                cache.fast_masks[slot] = cache.bin_glows[bin as usize] & !field.exact;
             }
         }
         cache.dirty_bins = dirty_bins;
@@ -1399,6 +1492,7 @@ pub(crate) fn deposit_glow_chunk(
             &cache.active_bins,
             &cache.bin_glows,
             params,
+            layout,
             exp_t,
             &mut cache.bin_fast,
             par,
@@ -1517,6 +1611,7 @@ pub(crate) fn deposit_glow_chunk(
         cache.active_bins.clear();
     }
     cache.fast_param_keys = current_param_keys;
+    cache.fast_temporal_phase = (cache.fast_temporal_phase + 1) % FAST_TEMPORAL_PHASES;
 }
 
 /// Lay the frame's glows over the cached geometry. Previous glow pixels are
@@ -1570,11 +1665,14 @@ pub(crate) fn deposit_glows(
         cache.grid_len = grid_len;
     }
 
-    // The current application has fewer than 64 glow primitives (even with
-    // three ordinary stars). Chunking keeps the representation safe if a
-    // future profile exceeds that limit, at the cost of another bin pass only
-    // in that unusual case.
-    let delta_fast = glows.len() <= u64::BITS as usize;
+    // Exact kernels need one identity bit per source. Fast scalar fields are
+    // additive and share the remaining generation bits, so a dense Tidal
+    // stream can stay in one persistent pass instead of disabling delta
+    // replay merely because it contains more than 64 tiny primitives.
+    let exact_count = glows.iter().filter(|glow| !glow.fast).count();
+    let grouped_fast = exact_count < u64::BITS as usize
+        || (exact_count == u64::BITS as usize && exact_count == glows.len());
+    let delta_fast = grouped_fast;
     if !delta_fast {
         // Multi-chunk source lists use the bounded replay path. Do not leave
         // the previous persistent result to be merged into this frame.
@@ -1582,9 +1680,13 @@ pub(crate) fn deposit_glows(
         cache.fast_masks.fill(0);
         cache.bin_fast.fill(FastBin::zero());
     }
-    for chunk in glows.chunks(u64::BITS as usize) {
+    if grouped_fast {
         deposit_glow_chunk(
-            segs, bin_off, chunk, grid_len, cache, par, nthreads, delta_fast,
+            segs, bin_off, glows, grid_len, cache, par, nthreads, delta_fast,
         );
+    } else {
+        for chunk in glows.chunks(u64::BITS as usize) {
+            deposit_glow_chunk(segs, bin_off, chunk, grid_len, cache, par, nthreads, false);
+        }
     }
 }
