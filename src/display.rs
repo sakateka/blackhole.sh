@@ -304,18 +304,53 @@ pub(crate) struct StatusLine {
     pub(crate) render_ms: f64,
 }
 
+/// Format a status number into an exact-width slot. Normal Rust formatting
+/// treats `width` as a minimum, which lets a field push everything after it
+/// sideways when it gains a digit. An out-of-range value gets an equally
+/// wide overflow marker instead, preserving the status layout.
+fn fixed_number(value: f64, width: usize, precision: usize, sign: bool) -> String {
+    let number = if sign {
+        format!("{value:+.precision$}")
+    } else {
+        format!("{value:.precision$}")
+    };
+    if number.len() > width {
+        return "#".repeat(width);
+    }
+    format!("{number:>width$}")
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::fixed_number;
+
+    #[test]
+    fn status_numbers_keep_their_exact_slot_width() {
+        assert_eq!(fixed_number(9.9, 5, 1, false), "  9.9");
+        assert_eq!(fixed_number(100.0, 5, 1, false), "100.0");
+        assert_eq!(fixed_number(-8.0, 6, 1, true), "  -8.0");
+        assert_eq!(fixed_number(8.0, 6, 1, true), "  +8.0");
+        assert_eq!(fixed_number(1_000.0, 5, 1, false), "#####");
+    }
+}
+
 pub(crate) fn draw_status(o: &Opt, out: &mut String, status: StatusLine) {
-    let state = if status.paused { " | paused" } else { "" };
-    let head = format!(" fps:{:.1} render:{:.2}ms", status.fps, status.render_ms);
+    let state = if status.paused {
+        " | paused"
+    } else {
+        "         "
+    };
+    let fps = fixed_number(status.fps, 5, 1, false);
+    let render_ms = fixed_number(status.render_ms, 8, 2, false);
+    let speed = fixed_number(o.speed, 7, 2, false);
+    let zoom = fixed_number(o.zoom, 4, 2, false);
+    let tilt = fixed_number(o.tilt, 6, 1, true);
+    let orbit = fixed_number(o.orbit, 6, 1, true);
+    let time = fixed_number(status.t, 10, 1, false);
+    let head = format!(" fps:{fps} render:{render_ms}ms");
     let text = format!(
-        " | funnel:{} | speed:{:.2}x | zoom:{:.2} | tilt:{:+.1}° | orbit:{:+.1}°/s{} | t:{:.1}",
+        " | funnel:{} | speed:{speed}x | zoom:{zoom} | tilt:{tilt}° | orbit:{orbit}°/s{state} | t:{time}",
         o.funnel.name(),
-        o.speed,
-        o.zoom,
-        o.tilt,
-        o.orbit,
-        state,
-        status.t
     );
     let width = o.cols.max(1);
     let head_vis: String = head.chars().take(width).collect();

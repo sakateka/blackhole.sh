@@ -637,7 +637,7 @@ pub(crate) fn fast_temporal_scheduled(bin: u32, phase: u32) -> bool {
     let cx = x as isize - BIN_C;
     let cy = y as isize - BIN_C;
     let cz = z as isize - BIN_C;
-    let inner = cx * cx + cy * cy + cz * cz <= 16;
+    let inner = cx * cx + cy * cy + cz * cz <= 25;
     inner || fast_temporal_slot(bin) == phase
 }
 
