@@ -1,6 +1,7 @@
 //! ASCII, Braille and Sixel encoders plus incremental terminal output.
 
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::options::{Mode, Opt, SUB_X, SUB_Y};
 use crate::render::{lum, worker_count, Frame};
@@ -290,18 +291,163 @@ pub(crate) fn draw_braille(o: &Opt, f: &Frame, out: &mut String, scr: &mut Scree
     scr.emit(o, &cells, cw, ch, out);
 }
 
-/// Draw a quiet one-line status bar in the last terminal row. It deliberately
-/// has no background or inverse attribute, and uses a dim neutral grey so it
-/// does not compete with the scene. The measured frame rate leads the line
-/// in a lighter grey - the one number that changes every frame deserves the
-/// one bit of emphasis the bar has. `render_ms` is the CPU time spent in
-/// `render_frame`, excluding frame-pacing sleep and terminal output.
+const STATUS_REFRESH: Duration = Duration::from_millis(100);
+const HISTORY_STEP: Duration = Duration::from_secs(1);
+const HISTORY_LEN: usize = 10;
+
+/// Owns the displayed performance samples. The current values change at most
+/// every 100 ms; the two histories receive one averaged sample per second.
+/// Keeping this state next to status formatting makes its cadence independent
+/// of the renderer's frame rate.
+pub(crate) struct StatusMetrics {
+    fps: f64,
+    render_ms: f64,
+    pending_fps_max: f64,
+    pending_render_max: f64,
+    pending_count: usize,
+    fps_sum: f64,
+    render_sum: f64,
+    sample_count: usize,
+    fps_history: [f64; HISTORY_LEN],
+    render_history: [f64; HISTORY_LEN],
+    history_len: usize,
+    last_refresh: Option<Instant>,
+    history_start: Option<Instant>,
+}
+
+impl StatusMetrics {
+    pub(crate) fn new() -> Self {
+        Self {
+            fps: 0.0,
+            render_ms: 0.0,
+            pending_fps_max: 0.0,
+            pending_render_max: 0.0,
+            pending_count: 0,
+            fps_sum: 0.0,
+            render_sum: 0.0,
+            sample_count: 0,
+            fps_history: [0.0; HISTORY_LEN],
+            render_history: [0.0; HISTORY_LEN],
+            history_len: 0,
+            last_refresh: None,
+            history_start: None,
+        }
+    }
+
+    /// Capture every frame and publish the maximum FPS and render time seen in
+    /// each 100 ms interval. Returns true when the caller should write a fresh
+    /// status line to the terminal.
+    pub(crate) fn update(&mut self, now: Instant, fps: f64, render_ms: f64) -> bool {
+        if self.pending_count == 0 {
+            self.pending_fps_max = fps;
+            self.pending_render_max = render_ms;
+        } else {
+            self.pending_fps_max = self.pending_fps_max.max(fps);
+            self.pending_render_max = self.pending_render_max.max(render_ms);
+        }
+        self.pending_count += 1;
+
+        if self
+            .last_refresh
+            .is_some_and(|last| now.duration_since(last) < STATUS_REFRESH)
+        {
+            return false;
+        }
+        self.last_refresh = Some(now);
+        self.fps = self.pending_fps_max;
+        self.render_ms = self.pending_render_max;
+        self.pending_count = 0;
+        self.fps_sum += self.fps;
+        self.render_sum += self.render_ms;
+        self.sample_count += 1;
+
+        let start = *self.history_start.get_or_insert(now);
+        let elapsed = now.duration_since(start);
+        if elapsed >= HISTORY_STEP {
+            let n = self.sample_count as f64;
+            let fps_avg = self.fps_sum / n;
+            let render_avg = self.render_sum / n;
+            // A very slow frame can cross more than one boundary. Repeating
+            // its average preserves the promised one column per wall second.
+            let seconds = elapsed.as_secs();
+            for _ in 0..seconds.min(HISTORY_LEN as u64) {
+                self.push_history(fps_avg, render_avg);
+            }
+            self.history_start = Some(start + Duration::from_secs(seconds));
+            self.fps_sum = 0.0;
+            self.render_sum = 0.0;
+            self.sample_count = 0;
+        }
+        true
+    }
+
+    /// Do not count time spent paused as empty/duplicated graph columns, but
+    /// make the first status line after the transition visible immediately.
+    pub(crate) fn rearm(&mut self, now: Instant) {
+        self.force_refresh();
+        self.history_start = Some(now);
+        self.fps_sum = 0.0;
+        self.render_sum = 0.0;
+        self.sample_count = 0;
+        self.pending_count = 0;
+    }
+
+    fn force_refresh(&mut self) {
+        self.last_refresh = None;
+    }
+
+    pub(crate) fn line(&self, t: f64, paused: bool) -> StatusLine {
+        StatusLine {
+            t,
+            paused,
+            fps: self.fps,
+            render_ms: self.render_ms,
+            fps_history: self.fps_history,
+            render_history: self.render_history,
+            history_len: self.history_len,
+        }
+    }
+
+    fn push_history(&mut self, fps: f64, render_ms: f64) {
+        if self.history_len < HISTORY_LEN {
+            self.fps_history[self.history_len] = fps;
+            self.render_history[self.history_len] = render_ms;
+            self.history_len += 1;
+        } else {
+            self.fps_history.rotate_left(1);
+            self.render_history.rotate_left(1);
+            self.fps_history[HISTORY_LEN - 1] = fps;
+            self.render_history[HISTORY_LEN - 1] = render_ms;
+        }
+    }
+}
+
+/// Snapshot for the quiet one-line status bar in the last terminal row.
+/// `render_ms` is CPU time spent in `render_frame`, excluding frame pacing and
+/// terminal output. Histories are chronological and contain completed seconds.
 #[derive(Clone, Copy)]
 pub(crate) struct StatusLine {
     pub(crate) t: f64,
     pub(crate) paused: bool,
     pub(crate) fps: f64,
     pub(crate) render_ms: f64,
+    fps_history: [f64; HISTORY_LEN],
+    render_history: [f64; HISTORY_LEN],
+    history_len: usize,
+}
+
+impl StatusLine {
+    pub(crate) fn single(t: f64, paused: bool, fps: f64, render_ms: f64) -> Self {
+        Self {
+            t,
+            paused,
+            fps,
+            render_ms,
+            fps_history: [0.0; HISTORY_LEN],
+            render_history: [0.0; HISTORY_LEN],
+            history_len: 0,
+        }
+    }
 }
 
 /// Format a status number into an exact-width slot. Normal Rust formatting
@@ -320,9 +466,36 @@ fn fixed_number(value: f64, width: usize, precision: usize, sign: bool) -> Strin
     format!("{number:>width$}")
 }
 
+/// Render a fixed ten-cell sparkline, with the newest completed second on the
+/// right. Each metric scales independently to its maximum in the visible
+/// window, so changes remain readable regardless of target FPS.
+fn sparkline(history: &[f64; HISTORY_LEN], len: usize) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+    let len = len.min(HISTORY_LEN);
+    let values = &history[..len];
+    let max = values
+        .iter()
+        .copied()
+        .filter(|value| value.is_finite())
+        .fold(0.0f64, f64::max);
+    let mut graph = String::with_capacity(HISTORY_LEN * 3);
+    graph.extend(std::iter::repeat_n(' ', HISTORY_LEN - len));
+    for &value in values {
+        let level = if max > 0.0 && value.is_finite() {
+            ((value.max(0.0) / max) * (BARS.len() - 1) as f64).round() as usize
+        } else {
+            0
+        };
+        graph.push(BARS[level.min(BARS.len() - 1)]);
+    }
+    graph
+}
+
 #[cfg(test)]
 mod status_tests {
-    use super::fixed_number;
+    use super::{fixed_number, sparkline, StatusMetrics, HISTORY_LEN};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn status_numbers_keep_their_exact_slot_width() {
@@ -332,24 +505,67 @@ mod status_tests {
         assert_eq!(fixed_number(8.0, 6, 1, true), "  +8.0");
         assert_eq!(fixed_number(1_000.0, 5, 1, false), "#####");
     }
+
+    #[test]
+    fn status_metrics_publish_100_ms_maxima() {
+        let start = Instant::now();
+        let mut metrics = StatusMetrics::new();
+
+        assert!(metrics.update(start, 30.0, 4.0));
+        assert!(!metrics.update(start + Duration::from_millis(20), 31.0, 7.0));
+        assert!(!metrics.update(start + Duration::from_millis(99), 40.0, 6.0));
+        assert!(metrics.update(start + Duration::from_millis(100), 32.0, 6.0));
+        let line = metrics.line(0.0, false);
+        assert_eq!(line.fps, 40.0);
+        assert_eq!(line.render_ms, 7.0);
+    }
+
+    #[test]
+    fn history_keeps_the_latest_ten_one_second_columns() {
+        let start = Instant::now();
+        let mut metrics = StatusMetrics::new();
+        for second in 0..=12 {
+            assert!(metrics.update(
+                start + Duration::from_secs(second),
+                second as f64,
+                second as f64 * 2.0,
+            ));
+        }
+
+        let line = metrics.line(0.0, false);
+        assert_eq!(line.history_len, HISTORY_LEN);
+        assert_eq!(
+            line.fps_history,
+            [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+        );
+        assert_eq!(line.render_history[HISTORY_LEN - 1], 24.0);
+    }
+
+    #[test]
+    fn sparkline_is_fixed_width_and_places_newest_sample_on_the_right() {
+        let mut history = [0.0; HISTORY_LEN];
+        history[..3].copy_from_slice(&[1.0, 2.0, 4.0]);
+        let graph = sparkline(&history, 3);
+
+        assert_eq!(graph.chars().count(), HISTORY_LEN);
+        assert_eq!(graph, "       ▃▅█");
+    }
 }
 
 pub(crate) fn draw_status(o: &Opt, out: &mut String, status: StatusLine) {
-    let state = if status.paused {
-        " | paused"
-    } else {
-        "         "
-    };
+    let state = if status.paused { " | ||" } else { "     " };
     let fps = fixed_number(status.fps, 5, 1, false);
-    let render_ms = fixed_number(status.render_ms, 8, 2, false);
+    let render_ms = fixed_number(status.render_ms, 6, 1, false);
     let speed = fixed_number(o.speed, 7, 2, false);
     let zoom = fixed_number(o.zoom, 4, 2, false);
     let tilt = fixed_number(o.tilt, 6, 1, true);
     let orbit = fixed_number(o.orbit, 6, 1, true);
     let time = fixed_number(status.t, 10, 1, false);
-    let head = format!(" fps:{fps} render:{render_ms}ms");
+    let fps_graph = sparkline(&status.fps_history, status.history_len);
+    let render_graph = sparkline(&status.render_history, status.history_len);
+    let head = format!(" fps:{fps}{fps_graph} rndr:{render_ms}ms{render_graph}");
     let text = format!(
-        " | funnel:{} | speed:{speed}x | zoom:{zoom} | tilt:{tilt}° | orbit:{orbit}°/s{state} | t:{time}",
+        " | fn:{} | v:{speed}× | z:{zoom} | θ:{tilt}° | ω:{orbit}°/s{state} | t:{time}",
         o.funnel.name(),
     );
     let width = o.cols.max(1);
@@ -382,7 +598,7 @@ pub(crate) fn draw_status(o: &Opt, out: &mut String, status: StatusLine) {
 /// broken run-length compression in every band it touches.
 pub(crate) const SIXEL_SKY_CUT: f64 = 0.17;
 
-pub(crate) fn draw_sixel(o: &Opt, f: &Frame, out: &mut String, status: StatusLine) {
+pub(crate) fn draw_sixel(o: &Opt, f: &Frame, out: &mut String, status: Option<StatusLine>) {
     // Sixel paints device pixels, so map the ray grid up to the target size
     // (nearest neighbour) instead of drawing the picture a fifth of the
     // window wide. Reserve the last terminal row for the status line.
@@ -496,7 +712,9 @@ pub(crate) fn draw_sixel(o: &Opt, f: &Frame, out: &mut String, status: StatusLin
         }
     }
     out.push_str("\x1b\\");
-    draw_status(o, out, status);
+    if let Some(status) = status {
+        draw_status(o, out, status);
+    }
 }
 
 /// 216-cube index of a colour (0..215)
@@ -532,16 +750,20 @@ pub(crate) fn draw_into(
     f: &Frame,
     out: &mut String,
     scr: &mut Screen,
-    status: StatusLine,
+    status: Option<StatusLine>,
 ) {
     match o.mode {
         Mode::Ascii => {
             draw_ascii(o, f, out, scr);
-            draw_status(o, out, status);
+            if let Some(status) = status {
+                draw_status(o, out, status);
+            }
         }
         Mode::Braille => {
             draw_braille(o, f, out, scr);
-            draw_status(o, out, status);
+            if let Some(status) = status {
+                draw_status(o, out, status);
+            }
         }
         Mode::Sixel => draw_sixel(o, f, out, status),
     }

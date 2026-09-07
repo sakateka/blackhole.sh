@@ -26,7 +26,7 @@ mod options;
 mod render;
 mod terminal;
 
-use display::{draw_into, Screen, StatusLine};
+use display::{draw_into, Screen, StatusLine, StatusMetrics};
 use matter::{glow_list, Stars};
 use options::parse_opt;
 use render::{render_frame, Frame, GeoCache};
@@ -67,12 +67,7 @@ fn main() {
             &f,
             &mut out,
             &mut scr,
-            StatusLine {
-                t,
-                paused: false,
-                fps: o.fps,
-                render_ms,
-            },
+            Some(StatusLine::single(t, false, o.fps, render_ms)),
         );
         println!("{out}");
         return;
@@ -102,6 +97,7 @@ fn main() {
     // so the reading freezes; resuming re-arms it without counting the gap.
     let mut fps = 0.0f64;
     let mut last_draw: Option<Instant> = None;
+    let mut status_metrics = StatusMetrics::new();
     loop {
         let step = last.elapsed().as_secs_f64();
         last = Instant::now();
@@ -115,20 +111,11 @@ fn main() {
             let render_start = Instant::now();
             render_frame(&o, t, &mut f, &mut cache, &glows);
             let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
+            let refresh_status = status_metrics.update(Instant::now(), fps, render_ms);
+            let status = refresh_status.then(|| status_metrics.line(t, paused));
             out.clear();
             out.push_str("\x1b[H");
-            draw_into(
-                &o,
-                &f,
-                &mut out,
-                &mut scr,
-                StatusLine {
-                    t,
-                    paused,
-                    fps,
-                    render_ms,
-                },
-            );
+            draw_into(&o, &f, &mut out, &mut scr, status);
             let _ = so.write_all(out.as_bytes());
             let _ = so.flush();
             let now = Instant::now();
@@ -163,6 +150,8 @@ fn main() {
                 Key::Char(' ') => {
                     paused = !paused;
                     last_draw = None;
+                    status_metrics.rearm(Instant::now());
+                    drawn = false;
                 }
                 Key::Char('+') | Key::Char('=') => {
                     o.zoom = (o.zoom * 1.15).clamp(0.25, 6.0);
@@ -224,6 +213,9 @@ fn main() {
                     drawn = false;
                 }
                 _ => {}
+            }
+            if paused && !drawn {
+                status_metrics.rearm(Instant::now());
             }
         }
     }
