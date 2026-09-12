@@ -190,7 +190,7 @@ pub(crate) fn axial_end(x: f64, t: &[f32]) -> f64 {
 /// both endpoints. The segment's stored unit axis and length make this
 /// root-free and division-free.
 /// Reference form of the exact integral, used by the quadrature test; the
-/// deposition loop calls `segment_glow_weight_at` with the per-glow
+/// deposition loop calls `segment_glow_weight_params` with the per-glow
 /// constants it already has.
 #[cfg(test)]
 #[inline]
@@ -325,6 +325,8 @@ pub(crate) fn mark_glow_bins(
 
     let axis_bounds = |i: isize| {
         if i == 0 || i == last {
+            // The bin index is clamped at the cube boundary. Recorded
+            // segments can consequently lie beyond the nominal edge.
             (0.0, GLOW_R * GLOW_R)
         } else {
             let lo = (i - BIN_C) as f64 * BIN_W;
@@ -341,6 +343,7 @@ pub(crate) fn mark_glow_bins(
     };
     let point_axis_min = |i: isize, p: f64| {
         if i == 0 || i == last {
+            // Clamped edge bins may contain points beyond the nominal cube.
             0.0
         } else {
             let lo = (i - BIN_C) as f64 * BIN_W;
@@ -368,6 +371,9 @@ pub(crate) fn mark_glow_bins(
         for y in (gy - gl.range).max(0)..=(gy + gl.range).min(last) {
             let (ymin, ymax) = axis_bounds(y);
             for x in (gx - gl.range).max(0)..=(gx + gl.range).min(last) {
+                // The box-to-point distance is a conservative lower bound:
+                // rejecting only when it exceeds the midpoint reach cannot
+                // remove a segment that the per-segment test would accept.
                 if xdist[x as usize] + ydist[y as usize] + zdist[z as usize] > gl.reach2 {
                     continue;
                 }
@@ -380,151 +386,6 @@ pub(crate) fn mark_glow_bins(
                     active_bins.push(b as u32);
                 }
                 bin_glows[b] |= bit;
-            }
-        }
-    }
-}
-
-/// Evaluate all glows that can reach one segment. The segment is loaded once,
-/// and its pixel accumulator is updated once after all glow contributions have
-/// been summed. This removes the random pixel read/modify/write from the
-/// innermost glow loop.
-#[inline(always)]
-pub(crate) fn segment_glow_add(
-    s: &Seg,
-    mask: u64,
-    glows: &[GlowParams],
-    erf_t: &[f32],
-) -> [f64; 3] {
-    let r2 = s.r2 as f64;
-    let sx = s.m[0] as f64;
-    let sy = s.m[1] as f64;
-    let sz = s.m[2] as f64;
-    let mut bits = mask;
-    let mut add = [0.0; 3];
-    while bits != 0 {
-        let i = bits.trailing_zeros() as usize;
-        bits &= bits - 1;
-        let gl = &glows[i];
-        if r2 < gl.inner2 || r2 > gl.outer2 {
-            continue;
-        }
-        let dmx = gl.p[0] - sx;
-        let dmy = gl.p[1] - sy;
-        let dmz = gl.p[2] - sz;
-        let dm2 = dmx * dmx + dmy * dmy + dmz * dmz;
-        if dm2 > gl.reach2 {
-            continue;
-        }
-        let e = if gl.fast {
-            segment_glow_midpoint(dm2, gl.inv2h, s)
-        } else {
-            segment_glow_weight_params(gl, s, erf_t, dmx, dmy, dmz)
-        };
-        add[0] += gl.c[0] * e;
-        add[1] += gl.c[1] * e;
-        add[2] += gl.c[2] * e;
-    }
-    add
-}
-
-/// Process a range of active spatial bins. Each segment belongs to exactly
-/// one bin, so partitioning bins gives workers disjoint input without locks.
-#[inline(always)]
-pub(crate) fn add_fast_pixel(buf: &mut GlowBuf, px: u32, energy: f32) {
-    // Fast field values are non-negative. Do not maintain a touched list for
-    // this dense path; the reduction scans the small output grid once, which
-    // is cheaper than a branch and push for every path segment.
-    let dst = &mut buf.fast_px[px as usize];
-    // All fast funnel primitives share this fixed shock-heated colour ratio;
-    // keep only scalar energy in both the field and the worker buffer.
-    *dst += energy;
-}
-
-#[inline(always)]
-pub(crate) fn add_exact_pixel(buf: &mut GlowBuf, px: u32, add: [f64; 3]) {
-    if add == [0.0; 3] {
-        return;
-    }
-    let dst = &mut buf.px[px as usize];
-    if *dst == [0.0; 3] {
-        buf.touched.push(px);
-    }
-    dst[0] += add[0];
-    dst[1] += add[1];
-    dst[2] += add[2];
-}
-
-/// Merge one worker's scalar f32 funnel field and exact f64 stellar field into
-/// the frame buffer. Keeping the two formats separate makes the hot funnel
-/// loop cheap without weakening the exact source kernel's accumulation.
-pub(crate) fn reduce_glow_buf(buf: &mut GlowBuf, st: &mut [[f64; 3]], lit: &mut Vec<u32>) {
-    for (i, slot) in buf.fast_px.iter_mut().enumerate() {
-        let energy = *slot;
-        *slot = 0.0;
-        if energy == 0.0 {
-            continue;
-        }
-        let dst = &mut st[i];
-        if *dst == [0.0; 3] {
-            lit.push(i as u32);
-        }
-        let add = energy as f64;
-        dst[0] += add;
-        dst[1] += add * 0.75;
-        dst[2] += add * 0.45;
-    }
-    for px in buf.touched.drain(..) {
-        let i = px as usize;
-        let add = buf.px[i];
-        buf.px[i] = [0.0; 3];
-        let dst = &mut st[i];
-        if *dst == [0.0; 3] {
-            lit.push(px);
-        }
-        dst[0] += add[0];
-        dst[1] += add[1];
-        dst[2] += add[2];
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn deposit_bin_range(
-    active_bins: &[u32],
-    begin: usize,
-    end: usize,
-    bin_field: &[u32],
-    bin_fast: &[FastBin],
-    fast_segs: &[FastSeg],
-    fast_off: &[u32],
-    segs: &[Seg],
-    bin_off: &[u32],
-    glows: &[GlowParams],
-    erf_t: &[f32],
-    replay_fast: bool,
-    buf: &mut GlowBuf,
-) {
-    for &bin in &active_bins[begin..end] {
-        let b = bin as usize;
-        let slot = bin_field[b];
-        let exact = if slot == u32::MAX {
-            0
-        } else {
-            bin_fast[slot as usize].exact
-        };
-        if replay_fast && slot != u32::MAX && bin_fast[slot as usize].peak >= FAST_BIN_LOD_MIN {
-            let field = &bin_fast[slot as usize].field;
-            // The compact arena is built before this kernel whenever a fast
-            // glow exists. Keeping the fallback out of the hot loop makes
-            // the common sparse-matrix representation branch-free.
-            for fs in &fast_segs[fast_off[b] as usize..fast_off[b + 1] as usize] {
-                let fast = field[(fs.px_sub & FAST_SUB_MASK) as usize];
-                add_fast_pixel(buf, fs.px_sub >> FAST_SUB_BITS, fast * fs.weight);
-            }
-        }
-        if exact != 0 {
-            for s in &segs[bin_off[b] as usize..bin_off[b + 1] as usize] {
-                add_exact_pixel(buf, s.px, segment_glow_add(s, exact, glows, erf_t));
             }
         }
     }
@@ -545,40 +406,6 @@ pub(crate) fn fast_subcell(s: &Seg, b: usize) -> usize {
     let iz =
         (((s.m[2] as f64 - lo_z) / BIN_W * FAST_SUBDIV_Z as f64) as usize).min(FAST_SUBDIV_Z - 1);
     ix + FAST_SUBDIV_X * iy + FAST_SUBDIV_X * FAST_SUBDIV_Y * iz
-}
-
-/// Split active bins by segment count rather than by bin count. Photon-sphere
-/// bins are much denser than the outer bins, so equal bin ranges otherwise
-/// leave one worker with almost all of the frame's work.
-pub(crate) fn split_bin_work(
-    active_bins: &[u32],
-    bin_off: &[u32],
-    workers: usize,
-) -> Vec<(usize, usize)> {
-    let total: u64 = active_bins
-        .iter()
-        .map(|&b| (bin_off[b as usize + 1] - bin_off[b as usize]) as u64)
-        .sum();
-    let mut ranges = Vec::with_capacity(workers);
-    let mut begin = 0;
-    let mut remaining = total;
-    for worker in 0..workers {
-        if begin == active_bins.len() {
-            break;
-        }
-        let left = (workers - worker) as u64;
-        let target = remaining.div_ceil(left);
-        let start = begin;
-        let mut work = 0u64;
-        while begin < active_bins.len() && (work < target || begin == start) {
-            let b = active_bins[begin] as usize;
-            work += (bin_off[b + 1] - bin_off[b]) as u64;
-            begin += 1;
-        }
-        ranges.push((start, begin));
-        remaining -= work;
-    }
-    ranges
 }
 
 /// Uniform bins over the cube of side BIN_N * BIN_W centred on the hole -
@@ -756,7 +583,6 @@ pub(crate) fn build_fast_arena(
 /// integral with transmittance - but only over
 /// the bins within the glow's reach, a few thousand segments instead of
 /// every segment tested against every glow.
-#[cfg(test)]
 pub(crate) fn deposit_one_impl<F, const FAST: bool>(
     gl: &Glow,
     segs: &[Seg],
@@ -766,9 +592,8 @@ pub(crate) fn deposit_one_impl<F, const FAST: bool>(
     F: FnMut(usize, [f64; 3]),
 {
     let erf_t = ERF_LUT.get_or_init(build_erf_lut);
-    let gr = gl.p.len();
-    let rej = gl.sig * 3.5 + 0.06 * gr;
-    let range = (rej / BIN_W).ceil() as isize + 1;
+    let params = GlowParams::new(gl);
+    let range = params.range;
     let cell = |v: f64| (((v / BIN_W).floor() as isize) + BIN_C).clamp(0, BIN_N as isize - 1);
     let (gx, gy, gz) = (cell(gl.p.x), cell(gl.p.y), cell(gl.p.z));
     let last = BIN_N as isize - 1;
@@ -796,18 +621,9 @@ pub(crate) fn deposit_one_impl<F, const FAST: bool>(
             (min2, lo2.max(hi2))
         }
     };
-    let inner = (gr - rej - 1e-4).max(0.0);
-    let outer = gr + rej + 1e-4;
-    let inner2 = inner * inner;
-    let outer2 = outer * outer;
-    let peak = gl.c[0].max(gl.c[1]).max(gl.c[2]);
-    let cutoff = if peak < 1.0 {
-        GLOW_CUTOFF_DIM
-    } else {
-        GLOW_CUTOFF_BRIGHT
-    };
-    let reach = cutoff * gl.sig + GLOW_SEG_HALF_MAX;
-    let reach2 = reach * reach;
+    let inner2 = params.inner2;
+    let outer2 = params.outer2;
+    let reach2 = params.reach2;
     // The same conservative query, this time around the glow's actual
     // position rather than around the hole. It removes corner bins from the
     // rectangular neighbourhood before touching their segment slices.
@@ -839,8 +655,6 @@ pub(crate) fn deposit_one_impl<F, const FAST: bool>(
     // per glow instead of once per touched segment. Neither kernel needs a
     // further scale factor - the exact integral folds `gl.sig` in
     // analytically, the midpoint quadrature has none.
-    let inv = gl.sig.recip();
-    let inv2h = inv * inv * 0.5;
     let cs = gl.c;
     for z in (gz - range).max(0)..=(gz + range).min(last) {
         let (zmin, zmax) = axis_bounds(z);
@@ -882,9 +696,9 @@ pub(crate) fn deposit_one_impl<F, const FAST: bool>(
                     // midpoint quadrature has no scale factor of its own, so
                     // both paths just multiply their kernel by the colour.
                     let e = if FAST {
-                        segment_glow_midpoint(dm2, inv2h, s)
+                        segment_glow_midpoint(dm2, params.inv2h, s)
                     } else {
-                        segment_glow_weight_at(gl, s, erf_t, inv, inv2h, dmx, dmy, dmz)
+                        segment_glow_weight_params(&params, s, erf_t, dmx, dmy, dmz)
                     };
                     out(s.px as usize, [cs[0] * e, cs[1] * e, cs[2] * e]);
                 }
@@ -923,7 +737,6 @@ pub(crate) struct FastBin {
     /// needs their scalar energy field.
     pub(crate) field: [f32; FAST_SUBCELLS],
     pub(crate) peak: f32,
-    pub(crate) exact: u64,
 }
 
 impl FastBin {
@@ -931,7 +744,6 @@ impl FastBin {
         FastBin {
             field: [0.0; FAST_SUBCELLS],
             peak: 0.0,
-            exact: 0,
         }
     }
 }
@@ -1031,51 +843,24 @@ pub(crate) fn fast_source_key(gl: &GlowParams) -> u64 {
     key
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct SourceLayout {
-    exact: usize,
-    fast_group_size: usize,
+/// Pack fast sources into at most 64 additive groups. Every group has the
+/// same number of sources except the last, so the mask does not need exact
+/// source identities.
+#[inline]
+pub(crate) fn fast_group_size(count: usize) -> usize {
+    count.max(1).div_ceil(u64::BITS as usize)
 }
 
-impl SourceLayout {
-    pub(crate) fn new(exact: usize, fast: usize) -> SourceLayout {
-        let available = u64::BITS as usize - exact;
-        let fast_group_size = if fast == 0 {
-            1
-        } else {
-            fast.div_ceil(available.max(1))
-        };
-        SourceLayout {
-            exact,
-            fast_group_size,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn source_bit(self, index: usize) -> u64 {
-        let bit = if index < self.exact {
-            index
-        } else {
-            self.exact + (index - self.exact) / self.fast_group_size
-        };
-        1u64 << bit
-    }
-
-    #[inline]
-    pub(crate) fn exact_mask(self) -> u64 {
-        if self.exact == u64::BITS as usize {
-            u64::MAX
-        } else {
-            (1u64 << self.exact) - 1
-        }
-    }
+#[inline]
+pub(crate) fn fast_source_bit(index: usize, group_size: usize) -> u64 {
+    1u64 << (index / group_size)
 }
 
 pub(crate) fn build_fast_bin(
     bin: u32,
     mask: u64,
     params: &[GlowParams],
-    layout: SourceLayout,
+    group_size: usize,
     exp_t: &[f32],
 ) -> FastBin {
     let b = bin as usize;
@@ -1090,15 +875,10 @@ pub(crate) fn build_fast_bin(
     let mut bits = mask;
     let mut out = FastBin::zero();
     while bits != 0 {
-        let i = bits.trailing_zeros() as usize;
+        let group = bits.trailing_zeros() as usize;
         bits &= bits - 1;
-        if i < layout.exact {
-            out.exact |= 1u64 << i;
-            continue;
-        }
-        let group = i - layout.exact;
-        let begin = layout.exact + group * layout.fast_group_size;
-        let end = (begin + layout.fast_group_size).min(params.len());
+        let begin = group * group_size;
+        let end = (begin + group_size).min(params.len());
         for gl in &params[begin..end] {
             let gx = gl.p[0] - lo[0];
             let gy = gl.p[1] - lo[1];
@@ -1128,7 +908,7 @@ pub(crate) fn build_fast_fields(
     active_bins: &[u32],
     bin_glows: &[u64],
     params: &[GlowParams],
-    layout: SourceLayout,
+    group_size: usize,
     exp_t: &[f32],
     fields: &mut [FastBin],
     par: bool,
@@ -1142,47 +922,19 @@ pub(crate) fn build_fast_fields(
     let chunk = active_bins.len().div_ceil(workers).max(1);
     if workers == 1 {
         for (&bin, out) in active_bins.iter().zip(fields.iter_mut()) {
-            *out = build_fast_bin(bin, bin_glows[bin as usize], params, layout, exp_t);
+            *out = build_fast_bin(bin, bin_glows[bin as usize], params, group_size, exp_t);
         }
     } else {
         std::thread::scope(|scope| {
             for (bins, out) in active_bins.chunks(chunk).zip(fields.chunks_mut(chunk)) {
                 scope.spawn(move || {
                     for (&bin, dst) in bins.iter().zip(out.iter_mut()) {
-                        *dst = build_fast_bin(bin, bin_glows[bin as usize], params, layout, exp_t);
+                        *dst =
+                            build_fast_bin(bin, bin_glows[bin as usize], params, group_size, exp_t);
                     }
                 });
             }
         });
-    }
-}
-
-/// Per-worker glow accumulation. `px` is dense so updates need no hashing;
-/// `touched` makes clearing and reduction proportional to the number of lit
-/// pixels rather than the size of the entire ray grid.
-#[derive(Default)]
-pub(crate) struct GlowBuf {
-    /// Exact stellar contributions retain f64 accumulation.
-    pub(crate) px: Vec<[f64; 3]>,
-    pub(crate) touched: Vec<u32>,
-    /// The sampled funnel field is already scalar f32; RGB is restored only
-    /// during reduction, avoiding three channel updates per segment.
-    pub(crate) fast_px: Vec<f32>,
-}
-
-impl GlowBuf {
-    pub(crate) fn new() -> GlowBuf {
-        GlowBuf::default()
-    }
-
-    pub(crate) fn resize(&mut self, len: usize) {
-        if self.px.len() != len {
-            self.px = vec![[0.0; 3]; len];
-            self.touched.clear();
-        }
-        if self.fast_px.len() != len {
-            self.fast_px = vec![0.0; len];
-        }
     }
 }
 
@@ -1193,8 +945,8 @@ pub(crate) struct GlowCache {
     /// pixel indices, so it no longer drags the sky and crossing data into
     /// cache for every segment contribution.
     pub(crate) st: Vec<[f64; 3]>,
-    /// One bit per glow for every spatial bin. A segment can therefore find
-    /// all possible sources with one compact load.
+    /// One bit per additive fast-source group for every spatial bin. A field
+    /// build can therefore find all possible sources with one compact load.
     pub(crate) bin_glows: Vec<u64>,
     /// Sparse fast-field samples, indexed through `bin_field`. They are kept
     /// only for active bins so the 75^3 query cube does not consume hundreds
@@ -1218,7 +970,6 @@ pub(crate) struct GlowCache {
     /// unchanged bins never revisit their segment records.
     pub(crate) fast_accum: Vec<f32>,
     pub(crate) active_bins: Vec<u32>,
-    pub(crate) bufs: Vec<GlowBuf>,
     /// Pixels lit by the current deposition.
     pub(crate) lit: Vec<u32>,
     /// Pixels lit by the previous deposition and therefore dirty after clear.
@@ -1231,7 +982,6 @@ pub(crate) struct GlowCache {
     pub(crate) dirty_fields: Vec<FastBin>,
     /// Sparse glow pixels are dynamic too, but do not belong in the trace mask.
     pub(crate) mask: Vec<bool>,
-    pub(crate) grid_len: usize,
     pub(crate) fast_temporal_phase: u32,
 }
 
@@ -1241,33 +991,20 @@ impl GlowCache {
     }
 }
 
-/// Upper bound for all dense worker accumulators together. At very large ray
-/// grids deposition uses fewer workers instead of multiplying memory use by
-/// the machine's CPU count.
-pub(crate) const GLOW_BUF_BUDGET: usize = 32 * 1024 * 1024;
 /// Bound persistent fast-field slots so temporal coherence cannot turn a
-/// long-running orbit into an unbounded cache. A slot is 144 bytes at the
-/// current 2x4x4 sampling, so this is about 18 MiB plus the index table.
+/// long-running orbit into an unbounded cache. A slot is 132 bytes at the
+/// current 2x4x4 sampling, so this is about 17 MiB plus the index table.
 pub(crate) const FAST_FIELD_CACHE_MAX: usize = 131_072;
 
-/// Lay the frame's glows over the cached geometry. Parallel workers retain
-/// their dense accumulation buffers between frames, but reduce and clear only
-/// pixels they actually touched. `lit` similarly identifies the Geo entries
-/// that need clearing at the beginning of the next glow frame.
-/// Deposit one <=64-glow chunk with a bin-major traversal. The old path was
-/// glow-major: the same dense photon-sphere bin was streamed once per glow.
-/// Here a segment is loaded once, the bin's glow bitmask selects its sources,
-/// and the compact pixel accumulator is updated once.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn deposit_glow_chunk(
-    segs: &[Seg],
+/// Refresh the sampled fast funnel field for the current frame. Exact stellar
+/// glows bypass the bin mask and are deposited separately, so this mask only
+/// needs additive fast-source groups.
+pub(crate) fn deposit_fast_glows(
     bin_off: &[u32],
     glows: &[Glow],
-    grid_len: usize,
     cache: &mut GlowCache,
     par: bool,
     nthreads: usize,
-    delta_fast: bool,
 ) {
     let bin_len = bin_off.len().saturating_sub(1);
     let same_bin_layout = cache.bin_glows.len() == bin_len;
@@ -1296,33 +1033,48 @@ pub(crate) fn deposit_glow_chunk(
         cache.bin_glows[bin as usize] = 0;
     }
 
-    // Exact sources keep one bit each because the segment integrator needs
-    // their identity. Dense sources only need a dirty-generation bit: their
-    // scalar fields are additive, so several sources can safely share one.
-    // Keeping exact sources first preserves the direct bit -> parameter map.
-    let mut params_storage = Vec::with_capacity(glows.len());
-    params_storage.extend(glows.iter().filter(|gl| !gl.fast).map(GlowParams::new));
-    let exact_count = params_storage.len();
-    params_storage.extend(glows.iter().filter(|gl| gl.fast).map(GlowParams::new));
+    let params_storage: Vec<GlowParams> = glows
+        .iter()
+        .filter(|gl| gl.fast)
+        .map(GlowParams::new)
+        .collect();
     let params: &[GlowParams] = &params_storage;
-    let fast_count = params.len() - exact_count;
-    let layout = SourceLayout::new(exact_count, fast_count);
+    let fast_count = params.len();
+    if fast_count == 0 || bin_len == 0 {
+        // Exact-only frames still pass through here after a fast frame. The
+        // old fast rows are already absent from the current active set, so a
+        // dense clear is the simplest exact reset for their scalar result.
+        cache.fast_accum.fill(0.0);
+        let zero = FastBin::zero();
+        for &bin in &previous_bins {
+            let slot = cache.bin_field[bin as usize];
+            if slot == u32::MAX {
+                continue;
+            }
+            cache.bin_fast[slot as usize] = zero;
+            cache.fast_masks[slot as usize] = 0;
+        }
+        cache.fast_param_keys.clear();
+        return;
+    }
+    let group_size = fast_group_size(fast_count);
     let temporal_volume = fast_count >= 16;
     let exp_t = FAST_EXP_LUT.get_or_init(build_fast_exp_lut);
     let mut changed_fast_mask = 0u64;
-    let mut current_param_keys = Vec::with_capacity(params.len());
-    let layout_changed = cache.fast_param_keys.len() != params.len();
+    let mut current_param_keys = Vec::with_capacity(fast_count);
+    let layout_changed = cache.fast_param_keys.len() != fast_count;
     for (i, gl) in params.iter().enumerate() {
         let key = fast_source_key(gl);
-        if gl.fast && (layout_changed || cache.fast_param_keys.get(i).copied() != Some(key)) {
-            changed_fast_mask |= layout.source_bit(i);
+        let bit = fast_source_bit(i, group_size);
+        if layout_changed || cache.fast_param_keys.get(i).copied() != Some(key) {
+            changed_fast_mask |= bit;
         }
         current_param_keys.push(key);
     }
     for (i, gl) in params.iter().enumerate() {
         mark_glow_bins(
             gl,
-            layout.source_bit(i),
+            fast_source_bit(i, group_size),
             &mut cache.bin_glows,
             &mut cache.active_bins,
         );
@@ -1334,6 +1086,22 @@ pub(crate) fn deposit_glow_chunk(
         let b = b as usize;
         bin_off[b] < bin_off[b + 1]
     });
+
+    if cache.active_bins.is_empty() {
+        cache.fast_accum.fill(0.0);
+        let zero = FastBin::zero();
+        for &bin in &previous_bins {
+            let slot = cache.bin_field[bin as usize];
+            if slot == u32::MAX {
+                continue;
+            }
+            cache.bin_fast[slot as usize] = zero;
+            cache.fast_masks[slot as usize] = 0;
+        }
+        cache.fast_param_keys = current_param_keys;
+        cache.fast_temporal_phase = (cache.fast_temporal_phase + 1) % FAST_TEMPORAL_PHASES;
+        return;
+    }
 
     // If a moving source would grow the persistent cache past its budget,
     // discard old slots and rebuild the current working set. This bounds the
@@ -1349,28 +1117,10 @@ pub(crate) fn deposit_glow_chunk(
         cache.bin_fast.clear();
         cache.fast_masks.clear();
     }
-    let use_delta = delta_fast && persistent;
-    if cache.active_bins.is_empty() {
-        if use_delta {
-            // With no current rows the mathematical result is exactly zero.
-            // Reset the dense accumulator directly instead of spending a
-            // full sparse walk subtracting rows whose output is disappearing.
-            cache.fast_accum.fill(0.0);
-            let zero = FastBin::zero();
-            for &bin in &previous_bins {
-                let slot = cache.bin_field[bin as usize];
-                if slot == u32::MAX {
-                    continue;
-                }
-                cache.bin_fast[slot as usize] = zero;
-                cache.fast_masks[slot as usize] = 0;
-            }
-            merge_fast_accum(&cache.fast_accum, &mut cache.st, &mut cache.lit);
-        }
-        cache.fast_param_keys = current_param_keys;
-        return;
-    }
-    if use_delta {
+    // All fast groups fit in one mask, so delta replay remains available
+    // whenever the persistent working-set budget allows it.
+    let use_delta = persistent;
+    if use_delta && !cache_reset {
         // A row that leaves the active set must be removed from the output
         // accumulator. Clear its cached field too, so reappearing in a later
         // frame is treated as a new row and gets added back.
@@ -1407,9 +1157,8 @@ pub(crate) fn deposit_glow_chunk(
         for &bin in &cache.active_bins {
             let b = bin as usize;
             let mask = cache.bin_glows[b];
-            let exact = mask & layout.exact_mask();
-            let fast_mask = mask & !exact;
-            let slot = if cache.bin_field[b] == u32::MAX {
+            let new_slot = cache.bin_field[b] == u32::MAX;
+            let slot = if new_slot {
                 let slot = cache.bin_fast.len() as u32;
                 cache.bin_field[b] = slot;
                 cache.bin_fast.push(FastBin::zero());
@@ -1419,18 +1168,20 @@ pub(crate) fn deposit_glow_chunk(
                 cache.bin_field[b]
             };
             let slot_i = slot as usize;
-            let new_slot = cache.fast_masks[slot_i] == 0 && cache.bin_fast[slot_i].exact == 0;
-            let mask_changed = cache.fast_masks[slot_i] != fast_mask;
-            let moving = (fast_mask & changed_fast_mask) != 0;
+            let mask_changed = cache.fast_masks[slot_i] != mask;
+            let moving = (mask & changed_fast_mask) != 0;
             let scheduled =
                 !temporal_volume || fast_temporal_scheduled(bin, cache.fast_temporal_phase);
-            if new_slot || ((!temporal_volume || scheduled) && (mask_changed || moving)) {
+            // A zeroed slot has no prior field to reuse. It must be built even
+            // on an unscheduled temporal phase; otherwise the first frame of
+            // a source can be silently omitted until its bin is scheduled.
+            let empty_slot = cache.fast_masks[slot_i] == 0 && cache.bin_fast[slot_i].peak == 0.0;
+            if new_slot
+                || empty_slot
+                || ((!temporal_volume || scheduled) && (mask_changed || moving))
+            {
                 dirty_bins.push(bin);
                 dirty_slots.push(slot_i as u32);
-            } else {
-                // Exact masks are cheap to refresh even when the scalar field
-                // is reusable: an exact glow may move inside its current bin.
-                cache.bin_fast[slot_i].exact = exact;
             }
         }
 
@@ -1450,7 +1201,7 @@ pub(crate) fn deposit_glow_chunk(
                 &dirty_bins,
                 &cache.bin_glows,
                 params,
-                layout,
+                group_size,
                 exp_t,
                 &mut dirty_fields[..n],
                 par,
@@ -1472,7 +1223,7 @@ pub(crate) fn deposit_glow_chunk(
                     );
                 }
                 cache.bin_fast[slot] = field;
-                cache.fast_masks[slot] = cache.bin_glows[bin as usize] & !field.exact;
+                cache.fast_masks[slot] = cache.bin_glows[bin as usize];
             }
         }
         cache.dirty_bins = dirty_bins;
@@ -1480,8 +1231,9 @@ pub(crate) fn deposit_glow_chunk(
         cache.dirty_fields = dirty_fields;
     } else {
         // The active set itself is larger than the persistent cache budget.
-        // Use the old bounded working-set path for this frame and release it
-        // after reduction instead of allowing the cache to grow unbounded.
+        // Use a bounded working set for this frame and release it after the
+        // scalar replay instead of allowing the cache to grow unbounded.
+        cache.fast_accum.fill(0.0);
         cache
             .bin_fast
             .resize(cache.active_bins.len(), FastBin::zero());
@@ -1492,110 +1244,28 @@ pub(crate) fn deposit_glow_chunk(
             &cache.active_bins,
             &cache.bin_glows,
             params,
-            layout,
+            group_size,
             exp_t,
             &mut cache.bin_fast,
             par,
             nthreads,
         );
-    }
-
-    let replay_exact = glows.iter().any(|gl| !gl.fast);
-    if use_delta {
-        // Fast rows have already updated the persistent scalar result. Merge
-        // it once over the output grid; if the chunk contains only fast
-        // sources there is no worker pass at all.
-        merge_fast_accum(&cache.fast_accum, &mut cache.st, &mut cache.lit);
-    }
-    if !use_delta || replay_exact {
-        if cache.grid_len != grid_len {
-            // A size change is an I-frame event, so release all old worker
-            // capacities once instead of letting several grid sizes accumulate.
-            cache.bufs.clear();
-            cache.grid_len = grid_len;
-        }
-        let bytes_per_buf = grid_len
-            .saturating_mul(std::mem::size_of::<[f64; 3]>())
-            .saturating_add(grid_len.saturating_mul(std::mem::size_of::<f32>()))
-            .max(1);
-        let memory_workers = (GLOW_BUF_BUDGET / bytes_per_buf).max(1);
-        let nt = if par {
-            nthreads.min(memory_workers).min(cache.active_bins.len())
-        } else {
-            1
-        };
-        let erf_t = ERF_LUT.get_or_init(build_erf_lut);
-
-        let workers = nt.max(1);
-        while cache.bufs.len() < workers {
-            cache.bufs.push(GlowBuf::new());
-        }
-        for buf in cache.bufs.iter_mut().take(workers) {
-            buf.resize(grid_len);
-        }
-
-        let replay_fast = !use_delta;
-        if nt <= 1 {
-            {
-                let active_bins = &cache.active_bins;
-                let bin_field = &cache.bin_field;
-                let bin_fast = &cache.bin_fast;
-                let fast_segs = &cache.fast_segs;
-                let fast_off = &cache.fast_off;
-                let buf = &mut cache.bufs[0];
-                deposit_bin_range(
-                    active_bins,
-                    0,
-                    active_bins.len(),
-                    bin_field,
-                    bin_fast,
-                    fast_segs,
-                    fast_off,
-                    segs,
-                    bin_off,
-                    params,
-                    erf_t,
-                    replay_fast,
-                    buf,
-                );
-            }
-            reduce_glow_buf(&mut cache.bufs[0], &mut cache.st, &mut cache.lit);
-        } else {
-            let ranges = split_bin_work(&cache.active_bins, bin_off, nt);
-            let active_bins = &cache.active_bins;
-            let bin_field = &cache.bin_field;
-            let bin_fast = &cache.bin_fast;
-            let fast_segs = &cache.fast_segs;
-            let fast_off = &cache.fast_off;
-            let bufs = &mut cache.bufs;
-            std::thread::scope(|sc| {
-                for ((begin, end), buf) in ranges.iter().copied().zip(bufs.iter_mut().take(nt)) {
-                    sc.spawn(move || {
-                        deposit_bin_range(
-                            active_bins,
-                            begin,
-                            end,
-                            bin_field,
-                            bin_fast,
-                            fast_segs,
-                            fast_off,
-                            segs,
-                            bin_off,
-                            params,
-                            erf_t,
-                            replay_fast,
-                            buf,
-                        );
-                    });
-                }
-            });
-            // Reduction remains deterministic in worker/range order. Fast field
-            // sums are accumulated in f32; exact stellar sums remain f64.
-            for buf in cache.bufs.iter_mut().take(ranges.len()) {
-                reduce_glow_buf(buf, &mut cache.st, &mut cache.lit);
-            }
+        let zero = FastBin::zero();
+        for (i, &bin) in cache.active_bins.iter().enumerate() {
+            apply_fast_bin_delta(
+                bin,
+                &zero,
+                &cache.bin_fast[i],
+                &cache.fast_segs,
+                &cache.fast_off,
+                &mut cache.fast_accum,
+            );
         }
     }
+
+    // Persistent rows have already applied their deltas above. A bounded
+    // working set used the same direct replay with a zero old field.
+    merge_fast_accum(&cache.fast_accum, &mut cache.st, &mut cache.lit);
 
     for i in 0..cache.active_bins.len() {
         let b = cache.active_bins[i] as usize;
@@ -1615,9 +1285,10 @@ pub(crate) fn deposit_glow_chunk(
 }
 
 /// Lay the frame's glows over the cached geometry. Previous glow pixels are
-/// cleared first, then all current sources are deposited through one
-/// bin-major pass. The compact `GlowCache::st` keeps this random-write path
-/// out of the large cold geometry records.
+/// cleared first, then fast funnel sources are deposited through a bin-major
+/// scalar pass and exact stellar sources through a source-major RGB pass.
+/// The compact `GlowCache::st` keeps this random-write path out of the large
+/// cold geometry records.
 pub(crate) fn deposit_glows(
     segs: &[Seg],
     bin_off: &[u32],
@@ -1650,43 +1321,34 @@ pub(crate) fn deposit_glows(
         cache.st[px as usize] = [0.0; 3];
         cache.mask[px as usize] = true;
     }
-    if glows.is_empty() || segs.is_empty() {
-        // Run the empty chunk once so rows from the preceding frame are
-        // subtracted from the persistent accumulator instead of leaving a
-        // temporal glow behind.
-        deposit_glow_chunk(segs, bin_off, &[], grid_len, cache, par, nthreads, true);
+    if glows.is_empty() || segs.is_empty() || bin_off.len() < 2 {
+        // There is no segment work to query, but a prior fast frame still
+        // needs its persistent scalar result cleared.
+        deposit_fast_glows(bin_off, &[], cache, par, nthreads);
         return;
     }
     if glows.iter().any(|glow| glow.fast) && cache.fast_off.len() != bin_off.len() {
         build_fast_arena(segs, bin_off, &mut cache.fast_segs, &mut cache.fast_off);
     }
-    if cache.grid_len != grid_len {
-        cache.bufs.clear();
-        cache.grid_len = grid_len;
-    }
+    deposit_fast_glows(bin_off, glows, cache, par, nthreads);
 
-    // Exact kernels need one identity bit per source. Fast scalar fields are
-    // additive and share the remaining generation bits, so a dense Tidal
-    // stream can stay in one persistent pass instead of disabling delta
-    // replay merely because it contains more than 64 tiny primitives.
-    let exact_count = glows.iter().filter(|glow| !glow.fast).count();
-    let grouped_fast = exact_count < u64::BITS as usize
-        || (exact_count == u64::BITS as usize && exact_count == glows.len());
-    let delta_fast = grouped_fast;
-    if !delta_fast {
-        // Multi-chunk source lists use the bounded replay path. Do not leave
-        // the previous persistent result to be merged into this frame.
-        cache.fast_accum.fill(0.0);
-        cache.fast_masks.fill(0);
-        cache.bin_fast.fill(FastBin::zero());
-    }
-    if grouped_fast {
-        deposit_glow_chunk(
-            segs, bin_off, glows, grid_len, cache, par, nthreads, delta_fast,
-        );
-    } else {
-        for chunk in glows.chunks(u64::BITS as usize) {
-            deposit_glow_chunk(segs, bin_off, chunk, grid_len, cache, par, nthreads, false);
-        }
+    // Exact stellar sources retain the source-major reference traversal. They
+    // are usually few, so the first split keeps this pass serial and writes
+    // straight into the frame's RGB accumulator.
+    for gl in glows.iter().filter(|glow| !glow.fast) {
+        deposit_one_impl::<_, false>(gl, segs, bin_off, &mut |px, add| {
+            if add == [0.0; 3] {
+                return;
+            }
+            let i = px;
+            let was_zero = cache.st[i] == [0.0; 3];
+            let dst = &mut cache.st[i];
+            dst[0] += add[0];
+            dst[1] += add[1];
+            dst[2] += add[2];
+            if was_zero {
+                cache.lit.push(px as u32);
+            }
+        });
     }
 }

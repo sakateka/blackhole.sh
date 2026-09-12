@@ -214,16 +214,34 @@ fn tone_table_stays_close_to_the_curve() {
 }
 
 #[test]
-fn dense_source_layout_keeps_exact_identity_past_64_glows() {
-    let layout = SourceLayout::new(8, 140);
-    assert_eq!(layout.exact_mask(), 0xff);
-    for i in 0..8 {
-        assert_eq!(layout.source_bit(i), 1u64 << i);
-    }
+fn dense_fast_groups_conserve_sources_past_64_glows() {
+    let count = 140;
+    let group_size = fast_group_size(count);
+    assert_eq!(group_size, 3);
 
-    let fast_bits: std::collections::BTreeSet<_> = (8..148).map(|i| layout.source_bit(i)).collect();
-    assert!(fast_bits.len() < 56, "dense sources were not grouped");
-    assert!(fast_bits.iter().all(|bit| bit & 0xff == 0));
+    let mut mask = 0u64;
+    for i in 0..count {
+        mask |= fast_source_bit(i, group_size);
+    }
+    assert_eq!(mask.count_ones(), count.div_ceil(group_size) as u32);
+    assert!(mask.count_ones() <= u64::BITS);
+
+    let glow = Glow {
+        p: V3::new(0.0, 0.0, 0.0),
+        c: [1.0; 3],
+        sig: 0.8,
+        fast: true,
+    };
+    let params = vec![GlowParams::new(&glow); count];
+    let exp_t = FAST_EXP_LUT.get_or_init(build_fast_exp_lut);
+    let center = BIN_C as usize;
+    let bin = center + BIN_N * (center + BIN_N * center);
+    let grouped = build_fast_bin(bin as u32, mask, &params, group_size, exp_t);
+    let single = build_fast_bin(bin as u32, 1, &params[..1], 1, exp_t);
+    for (&got, &one) in grouped.field.iter().zip(&single.field) {
+        let expected = (0..count).fold(0.0f32, |sum, _| sum + one);
+        assert_eq!(got, expected);
+    }
 }
 
 #[test]
