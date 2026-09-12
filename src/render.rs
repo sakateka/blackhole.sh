@@ -818,6 +818,18 @@ pub(crate) fn render_frame(o: &Opt, t: f64, f: &mut Frame, cache: &mut GeoCache,
         }
         let geo = &mut cache.geo;
         let mask = &mut cache.mask;
+        let trace_band = |y0: usize, band: &mut [Geo], mband: &mut [bool], slot: &mut Vec<Seg>| {
+            for (j, (rowgeo, rowmask)) in band.chunks_mut(w).zip(mband.chunks_mut(w)).enumerate() {
+                let y = y0 + j;
+                for (x, (g, m)) in rowgeo.iter_mut().zip(rowmask.iter_mut()).enumerate() {
+                    let dir = cam.ray(x, y, w, h, zoom, shift);
+                    trace_geo(&cam, dir, ppc0, om_max, g, y * w + x, slot);
+                    // remember which pixels can ever change - the P-frames scan this
+                    // byte mask instead of streaming the whole geometry cache
+                    *m = !g.is_static();
+                }
+            }
+        };
         // The arena can hold every ray at its step budget; reserving that
         // up front is free (untouched pages of the large allocation are
         // never faulted in) and removes the repeated doubling copies a
@@ -846,23 +858,10 @@ pub(crate) fn render_frame(o: &Opt, t: f64, f: &mut Frame, cache: &mut GeoCache,
                     .zip(local.iter_mut())
                     .enumerate()
                 {
-                    let cam = &cam;
+                    let trace_band = &trace_band;
                     sc.spawn(move || {
                         let y0 = n * rows_per;
-                        for (j, (rowgeo, rowmask)) in
-                            band.chunks_mut(w).zip(mband.chunks_mut(w)).enumerate()
-                        {
-                            let y = y0 + j;
-                            for (x, (g, m)) in rowgeo.iter_mut().zip(rowmask.iter_mut()).enumerate()
-                            {
-                                let dir = cam.ray(x, y, w, h, zoom, shift);
-                                trace_geo(cam, dir, ppc0, om_max, g, y * w + x, slot);
-                                // remember which pixels can ever change - the
-                                // P-frames scan this byte mask instead of
-                                // streaming the whole geometry cache
-                                *m = !g.is_static();
-                            }
-                        }
+                        trace_band(y0, band, mband, slot);
                     });
                 }
             });
@@ -871,14 +870,7 @@ pub(crate) fn render_frame(o: &Opt, t: f64, f: &mut Frame, cache: &mut GeoCache,
             }
             cache.band_bufs = local;
         } else {
-            for y in 0..h {
-                for x in 0..w {
-                    let i = y * w + x;
-                    let dir = cam.ray(x, y, w, h, zoom, shift);
-                    trace_geo(&cam, dir, ppc0, om_max, &mut geo[i], i, &mut segs);
-                    mask[i] = !geo[i].is_static();
-                }
-            }
+            trace_band(0, geo, mask, &mut segs);
         }
         // index the segment arena by position (in-place counting sort into
         // 1.2-unit cells): the per-frame glow pass then touches only the few
@@ -957,54 +949,45 @@ pub(crate) fn render_frame(o: &Opt, t: f64, f: &mut Frame, cache: &mut GeoCache,
         cache.glow.mask.resize(cache.geo.len(), false);
     }
     let geo = &cache.geo;
+    let mask = &cache.mask;
     let glow_mask = &cache.glow.mask;
     let glow_st = &cache.glow.st;
+    let shade_band = |start: usize, band: &mut [[f64; 3]]| {
+        let end = start + band.len();
+        let geoband = &geo[start..end];
+        let maskband = &mask[start..end];
+        let glow_mask_band = &glow_mask[start..end];
+        let stband = &glow_st[start..end];
+        if skip_static {
+            for ((((p, m), gm), g), st) in band
+                .iter_mut()
+                .zip(maskband)
+                .zip(glow_mask_band)
+                .zip(geoband)
+                .zip(stband)
+            {
+                if !(*m || *gm) {
+                    continue;
+                }
+                *p = shade(g, st, &ctx);
+            }
+        } else {
+            for ((p, g), st) in band.iter_mut().zip(geoband).zip(stband) {
+                *p = shade(g, st, &ctx);
+            }
+        }
+    };
     if par {
         thread::scope(|sc| {
-            for (n, (((band, mband), gmband), stband)) in px
-                .chunks_mut(rows_per * w)
-                .zip(cache.mask.chunks(rows_per * w))
-                .zip(glow_mask.chunks(rows_per * w))
-                .zip(glow_st.chunks(rows_per * w))
-                .enumerate()
-            {
-                let src = &geo[n * rows_per * w..];
-                let ctx = &ctx;
+            let shade_band = &shade_band;
+            for (n, band) in px.chunks_mut(rows_per * w).enumerate() {
                 sc.spawn(move || {
-                    if skip_static {
-                        for ((((p, m), gm), g), st) in
-                            band.iter_mut().zip(mband).zip(gmband).zip(src).zip(stband)
-                        {
-                            if !(*m || *gm) {
-                                continue;
-                            }
-                            *p = shade(g, st, ctx);
-                        }
-                    } else {
-                        for ((p, g), st) in band.iter_mut().zip(src).zip(stband) {
-                            *p = shade(g, st, ctx);
-                        }
-                    }
+                    shade_band(n * rows_per * w, band);
                 });
             }
         });
-    } else if skip_static {
-        for ((((p, m), gm), g), st) in px
-            .iter_mut()
-            .zip(cache.mask.iter())
-            .zip(glow_mask.iter())
-            .zip(geo.iter())
-            .zip(glow_st.iter())
-        {
-            if !(*m || *gm) {
-                continue;
-            }
-            *p = shade(g, st, &ctx);
-        }
     } else {
-        for ((p, g), st) in px.iter_mut().zip(geo.iter()).zip(glow_st.iter()) {
-            *p = shade(g, st, &ctx);
-        }
+        shade_band(0, px);
     }
 
     // The previous glow pixels were redrawn above after their old `st` value

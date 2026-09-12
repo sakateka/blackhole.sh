@@ -182,59 +182,8 @@ pub(crate) fn cell_rgb(o: &Opt, c: &[f64]) -> [u8; 3] {
     [q(c[0]), q(c[1]), q(c[2])]
 }
 
-pub(crate) fn draw_ascii(o: &Opt, f: &Frame, out: &mut String, scr: &mut Screen) {
+fn draw_text<const BRAILLE: bool>(o: &Opt, f: &Frame, out: &mut String, scr: &mut Screen) {
     let ramp = &o.ramp;
-    let cw = f.w / SUB_X;
-    // Keep the terminal's last row for the unobtrusive status line.
-    let ch = (f.h / SUB_Y).min(o.rows.saturating_sub(1));
-    let mut cells = vec![
-        Cell {
-            ch: ' ',
-            rgb: [0; 3],
-        };
-        cw * ch
-    ];
-    fill_text_cells(&mut cells, cw, ch, worker_count(o.threads), |y0, band| {
-        for (row_no, row) in band.chunks_mut(cw).enumerate() {
-            let cy = y0 + row_no;
-            for (cx, cell) in row.iter_mut().enumerate() {
-                let mut acc = [0.0; 3];
-                for sy in 0..SUB_Y {
-                    for sx in 0..SUB_X {
-                        let p = f.px[(cy * SUB_Y + sy) * f.w + cx * SUB_X + sx];
-                        acc[0] += p[0];
-                        acc[1] += p[1];
-                        acc[2] += p[2];
-                    }
-                }
-                let n = (SUB_X * SUB_Y) as f64;
-                let c = [acc[0] / n, acc[1] / n, acc[2] / n];
-                let l = lum(&c);
-                let idx = ((ramp.len() - 1) as f64 * l).round() as usize;
-                *cell = Cell {
-                    ch: ramp[idx],
-                    rgb: cell_rgb(o, &c),
-                };
-            }
-        }
-    });
-    scr.emit(o, &cells, cw, ch, out);
-}
-
-pub(crate) fn dot_bit(sx: usize, sy: usize) -> u8 {
-    match (sx, sy) {
-        (0, 0) => 0x01,
-        (0, 1) => 0x02,
-        (0, 2) => 0x04,
-        (0, 3) => 0x40,
-        (1, 0) => 0x08,
-        (1, 1) => 0x10,
-        (1, 2) => 0x20,
-        _ => 0x80,
-    }
-}
-
-pub(crate) fn draw_braille(o: &Opt, f: &Frame, out: &mut String, scr: &mut Screen) {
     let cw = f.w / SUB_X;
     // Keep the terminal's last row for the unobtrusive status line.
     let ch = (f.h / SUB_Y).min(o.rows.saturating_sub(1));
@@ -257,38 +206,58 @@ pub(crate) fn draw_braille(o: &Opt, f: &Frame, out: &mut String, scr: &mut Scree
                         acc[0] += p[0];
                         acc[1] += p[1];
                         acc[2] += p[2];
-                        lums[sy * SUB_X + sx] = lum(&p);
+                        if BRAILLE {
+                            lums[sy * SUB_X + sx] = lum(&p);
+                        }
                     }
                 }
                 let n = (SUB_X * SUB_Y) as f64;
                 let c = [acc[0] / n, acc[1] / n, acc[2] / n];
                 let l = lum(&c);
-                // punch the brightest sub-cells first: grey level -> number of dots
-                let dots = (l * 8.0).round() as usize;
-                let mut bits = 0u8;
-                for _ in 0..dots.min(8) {
-                    let mut best = 0usize;
-                    for k in 0..8 {
-                        if lums[k] > lums[best] {
-                            best = k;
+                let ch = if BRAILLE {
+                    // punch the brightest sub-cells first: grey level -> number of dots
+                    let dots = (l * 8.0).round() as usize;
+                    let mut bits = 0u8;
+                    for _ in 0..dots.min(8) {
+                        let mut best = 0usize;
+                        for k in 0..8 {
+                            if lums[k] > lums[best] {
+                                best = k;
+                            }
                         }
+                        lums[best] = -1.0;
+                        bits |= dot_bit(best % SUB_X, best / SUB_X);
                     }
-                    lums[best] = -1.0;
-                    bits |= dot_bit(best % SUB_X, best / SUB_X);
-                }
-                // faint stars still get a single dot
-                if bits == 0 && l > 0.03 {
-                    bits = dot_bit(0, 0);
-                }
-                let ch4 = char::from_u32(0x2800 + bits as u32).unwrap_or(' ');
+                    // faint stars still get a single dot
+                    if bits == 0 && l > 0.03 {
+                        bits = dot_bit(0, 0);
+                    }
+                    char::from_u32(0x2800 + bits as u32).unwrap_or(' ')
+                } else {
+                    let idx = ((ramp.len() - 1) as f64 * l).round() as usize;
+                    ramp[idx]
+                };
                 *cell = Cell {
-                    ch: ch4,
+                    ch,
                     rgb: cell_rgb(o, &c),
                 };
             }
         }
     });
     scr.emit(o, &cells, cw, ch, out);
+}
+
+pub(crate) fn dot_bit(sx: usize, sy: usize) -> u8 {
+    match (sx, sy) {
+        (0, 0) => 0x01,
+        (0, 1) => 0x02,
+        (0, 2) => 0x04,
+        (0, 3) => 0x40,
+        (1, 0) => 0x08,
+        (1, 1) => 0x10,
+        (1, 2) => 0x20,
+        _ => 0x80,
+    }
 }
 
 const STATUS_REFRESH: Duration = Duration::from_millis(100);
@@ -598,7 +567,7 @@ pub(crate) fn draw_status(o: &Opt, out: &mut String, status: StatusLine) {
 /// broken run-length compression in every band it touches.
 pub(crate) const SIXEL_SKY_CUT: f64 = 0.17;
 
-pub(crate) fn draw_sixel(o: &Opt, f: &Frame, out: &mut String, status: Option<StatusLine>) {
+pub(crate) fn draw_sixel(o: &Opt, f: &Frame, out: &mut String) {
     // Sixel paints device pixels, so map the ray grid up to the target size
     // (nearest neighbour) instead of drawing the picture a fifth of the
     // window wide. Reserve the last terminal row for the status line.
@@ -712,9 +681,6 @@ pub(crate) fn draw_sixel(o: &Opt, f: &Frame, out: &mut String, status: Option<St
         }
     }
     out.push_str("\x1b\\");
-    if let Some(status) = status {
-        draw_status(o, out, status);
-    }
 }
 
 /// 216-cube index of a colour (0..215)
@@ -753,18 +719,11 @@ pub(crate) fn draw_into(
     status: Option<StatusLine>,
 ) {
     match o.mode {
-        Mode::Ascii => {
-            draw_ascii(o, f, out, scr);
-            if let Some(status) = status {
-                draw_status(o, out, status);
-            }
-        }
-        Mode::Braille => {
-            draw_braille(o, f, out, scr);
-            if let Some(status) = status {
-                draw_status(o, out, status);
-            }
-        }
-        Mode::Sixel => draw_sixel(o, f, out, status),
+        Mode::Ascii => draw_text::<false>(o, f, out, scr),
+        Mode::Braille => draw_text::<true>(o, f, out, scr),
+        Mode::Sixel => draw_sixel(o, f, out),
+    }
+    if let Some(status) = status {
+        draw_status(o, out, status);
     }
 }
