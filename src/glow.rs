@@ -1061,15 +1061,15 @@ pub(crate) fn deposit_fast_glows(
     let temporal_volume = fast_count >= 16;
     let exp_t = FAST_EXP_LUT.get_or_init(build_fast_exp_lut);
     let mut changed_fast_mask = 0u64;
-    let mut current_param_keys = Vec::with_capacity(fast_count);
     let layout_changed = cache.fast_param_keys.len() != fast_count;
+    cache.fast_param_keys.resize(fast_count, 0);
     for (i, gl) in params.iter().enumerate() {
         let key = fast_source_key(gl);
         let bit = fast_source_bit(i, group_size);
-        if layout_changed || cache.fast_param_keys.get(i).copied() != Some(key) {
+        if layout_changed || cache.fast_param_keys[i] != key {
             changed_fast_mask |= bit;
         }
-        current_param_keys.push(key);
+        cache.fast_param_keys[i] = key;
     }
     for (i, gl) in params.iter().enumerate() {
         mark_glow_bins(
@@ -1098,7 +1098,6 @@ pub(crate) fn deposit_fast_glows(
             cache.bin_fast[slot as usize] = zero;
             cache.fast_masks[slot as usize] = 0;
         }
-        cache.fast_param_keys = current_param_keys;
         cache.fast_temporal_phase = (cache.fast_temporal_phase + 1) % FAST_TEMPORAL_PHASES;
         return;
     }
@@ -1277,10 +1276,8 @@ pub(crate) fn deposit_fast_glows(
         }
         cache.bin_fast.clear();
         cache.fast_masks.clear();
-        cache.fast_param_keys.clear();
         cache.active_bins.clear();
     }
-    cache.fast_param_keys = current_param_keys;
     cache.fast_temporal_phase = (cache.fast_temporal_phase + 1) % FAST_TEMPORAL_PHASES;
 }
 
