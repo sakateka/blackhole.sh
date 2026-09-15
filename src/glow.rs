@@ -181,58 +181,6 @@ pub(crate) fn axial_end(x: f64, t: &[f32]) -> f64 {
     }
 }
 
-/// The exact line integral of the glow's gaussian exp(-d^2 / 2 sig^2)
-/// along the segment, times the transmittance in effect when it was
-/// traced: split the glow offset into its axial and perpendicular parts
-/// (relative to the midpoint, which the tail cutoff already needs, so the
-/// two share every product), keep the perpendicular factor as-is and
-/// integrate the axial gaussian in closed form - erf at the distances from
-/// both endpoints. The segment's stored unit axis and length make this
-/// root-free and division-free.
-/// Reference form of the exact integral, used by the quadrature test; the
-/// deposition loop calls `segment_glow_weight_params` with the per-glow
-/// constants it already has.
-#[cfg(test)]
-#[inline]
-pub(crate) fn segment_glow_weight(gl: &Glow, s: &Seg, erf_t: &[f32]) -> f64 {
-    let inv = gl.sig.recip();
-    segment_glow_weight_at(
-        gl,
-        s,
-        erf_t,
-        inv,
-        inv * inv * 0.5,
-        gl.p.x - s.m[0] as f64,
-        gl.p.y - s.m[1] as f64,
-        gl.p.z - s.m[2] as f64,
-    )
-}
-
-/// The exact line integral above, with the per-glow constants and the
-/// midpoint offset already computed by the caller (the tail cutoff needs
-/// the same products, so nothing is evaluated twice).
-#[cfg(test)]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn segment_glow_weight_at(
-    gl: &Glow,
-    s: &Seg,
-    erf_t: &[f32],
-    inv: f64,
-    inv2h: f64,
-    dmx: f64,
-    dmy: f64,
-    dmz: f64,
-) -> f64 {
-    let dm2 = dmx * dmx + dmy * dmy + dmz * dmz;
-    let q = dmx * s.u[0] as f64 + dmy * s.u[1] as f64 + dmz * s.u[2] as f64;
-    let perp2 = (dm2 - q * q).max(0.0);
-    let dl = s.dl as f64;
-    let along = q + 0.5 * dl;
-    let axial = axial_end(along * inv, erf_t) + axial_end((dl - along) * inv, erf_t);
-    fast_exp_neg(perp2 * inv2h) * gl.sig * axial * s.tr as f64
-}
-
 /// Fast quadrature for the broad, low-contrast funnel groups. Their Gaussian
 /// radius is comparable to a traced segment, so sampling the segment midpoint
 /// is sufficient at terminal precision and avoids the two axial LUT lookups.
@@ -289,11 +237,19 @@ impl GlowParams {
     }
 }
 
-/// The exact finite-segment integral for the segment-centric deposition path.
-/// The midpoint offset and all glow constants are shared with the tail test,
-/// so the hot loop does not repeat setup work for a segment/glow pair.
+/// The exact line integral of the glow's gaussian exp(-d^2 / 2 sig^2)
+/// along the segment, times the transmittance in effect when it was
+/// traced: split the glow offset into its axial and perpendicular parts
+/// (relative to the midpoint, which the tail cutoff already needs, so the
+/// two share every product), keep the perpendicular factor as-is and
+/// integrate the axial gaussian in closed form - erf at the distances from
+/// both endpoints. The segment's stored unit axis and length make this
+/// root-free and division-free.
+///
+/// The midpoint offset and all glow constants come from the caller: the tail
+/// cutoff computes exactly the same products, so nothing is evaluated twice.
 #[inline(always)]
-pub(crate) fn segment_glow_weight_params(
+pub(crate) fn segment_glow_weight(
     gl: &GlowParams,
     s: &Seg,
     erf_t: &[f32],
@@ -310,18 +266,19 @@ pub(crate) fn segment_glow_weight_params(
     fast_exp_neg(perp2 * gl.inv2h) * gl.sig * axial * s.tr as f64
 }
 
-/// Add a glow to every conservative bin its tail can reach. The bit mask is
-/// the key change from the old glow-major loop: a bin is visited once in the
-/// frame even when many stream glows overlap it.
-pub(crate) fn mark_glow_bins(
-    gl: &GlowParams,
-    bit: u64,
-    bin_glows: &mut [u64],
-    active_bins: &mut Vec<u32>,
-) {
-    let cell = |v: f64| (((v / BIN_W).floor() as isize) + BIN_C).clamp(0, BIN_N as isize - 1);
-    let (gx, gy, gz) = (cell(gl.p[0]), cell(gl.p[1]), cell(gl.p[2]));
+/// Visit every bin whose axis-aligned box can hold a segment this glow
+/// reaches. Two conservative rejects run per bin - the radial shell around
+/// the hole (a segment is binned by its midpoint, so a bin outside the
+/// glow's own shell cannot hold one) and the box-to-point distance around
+/// the glow itself - and neither can drop a bin the per-segment test would
+/// have accepted. The bin mask and the exact deposition share this single
+/// traversal: their rejection geometry is identical, only what they do with
+/// an accepted bin differs.
+#[inline(always)]
+fn visit_glow_bins(gl: &GlowParams, mut visit: impl FnMut(usize)) {
     let last = BIN_N as isize - 1;
+    let cell = |v: f64| (((v / BIN_W).floor() as isize) + BIN_C).clamp(0, last);
+    let (gx, gy, gz) = (cell(gl.p[0]), cell(gl.p[1]), cell(gl.p[2]));
 
     let axis_bounds = |i: isize| {
         if i == 0 || i == last {
@@ -341,29 +298,27 @@ pub(crate) fn mark_glow_bins(
             (min2, lo2.max(hi2))
         }
     };
-    let point_axis_min = |i: isize, p: f64| {
-        if i == 0 || i == last {
-            // Clamped edge bins may contain points beyond the nominal cube.
-            0.0
-        } else {
-            let lo = (i - BIN_C) as f64 * BIN_W;
-            let hi = lo + BIN_W;
-            if p < lo {
-                (p - lo) * (p - lo)
-            } else if p > hi {
-                (p - hi) * (p - hi)
-            } else {
+    // Per-axis squared distance from the glow to each bin slab, tabulated
+    // once so the triple loop only adds three numbers per bin.
+    let mut dist = [[0.0f64; BIN_N]; 3];
+    for (axis, col) in dist.iter_mut().enumerate() {
+        for (i, d) in col.iter_mut().enumerate() {
+            *d = if i == 0 || i as isize == last {
+                // Clamped edge bins may contain points beyond the nominal cube.
                 0.0
-            }
+            } else {
+                let lo = (i as isize - BIN_C) as f64 * BIN_W;
+                let hi = lo + BIN_W;
+                let p = gl.p[axis];
+                if p < lo {
+                    (p - lo) * (p - lo)
+                } else if p > hi {
+                    (p - hi) * (p - hi)
+                } else {
+                    0.0
+                }
+            };
         }
-    };
-    let mut xdist = [0.0; BIN_N];
-    let mut ydist = [0.0; BIN_N];
-    let mut zdist = [0.0; BIN_N];
-    for i in 0..BIN_N {
-        xdist[i] = point_axis_min(i as isize, gl.p[0]);
-        ydist[i] = point_axis_min(i as isize, gl.p[1]);
-        zdist[i] = point_axis_min(i as isize, gl.p[2]);
     }
 
     for z in (gz - gl.range).max(0)..=(gz + gl.range).min(last) {
@@ -371,41 +326,61 @@ pub(crate) fn mark_glow_bins(
         for y in (gy - gl.range).max(0)..=(gy + gl.range).min(last) {
             let (ymin, ymax) = axis_bounds(y);
             for x in (gx - gl.range).max(0)..=(gx + gl.range).min(last) {
-                // The box-to-point distance is a conservative lower bound:
-                // rejecting only when it exceeds the midpoint reach cannot
-                // remove a segment that the per-segment test would accept.
-                if xdist[x as usize] + ydist[y as usize] + zdist[z as usize] > gl.reach2 {
+                if dist[0][x as usize] + dist[1][y as usize] + dist[2][z as usize] > gl.reach2 {
                     continue;
                 }
                 let (xmin, xmax) = axis_bounds(x);
                 if ymin + zmin + xmin > gl.outer2 || ymax + zmax + xmax < gl.inner2 {
                     continue;
                 }
-                let b = (x + BIN_N as isize * (y + BIN_N as isize * z)) as usize;
-                if bin_glows[b] == 0 {
-                    active_bins.push(b as u32);
-                }
-                bin_glows[b] |= bit;
+                visit((x + BIN_N as isize * (y + BIN_N as isize * z)) as usize);
             }
         }
     }
 }
 
+/// Add a glow to every conservative bin its tail can reach. The bit mask is
+/// the key change from the old glow-major loop: a bin is visited once in the
+/// frame even when many stream glows overlap it.
+pub(crate) fn mark_glow_bins(
+    gl: &GlowParams,
+    bit: u64,
+    bin_glows: &mut [u64],
+    active_bins: &mut Vec<u32>,
+) {
+    visit_glow_bins(gl, |b| {
+        if bin_glows[b] == 0 {
+            active_bins.push(b as u32);
+        }
+        bin_glows[b] |= bit;
+    });
+}
+
+/// The bin cube coordinates of a bin index, and the world position of its
+/// low corner - the two things every bin-local computation starts from.
+#[inline(always)]
+pub(crate) fn bin_xyz(b: usize) -> (usize, usize, usize) {
+    (b % BIN_N, (b / BIN_N) % BIN_N, b / (BIN_N * BIN_N))
+}
+
+#[inline(always)]
+pub(crate) fn bin_lo(b: usize) -> [f64; 3] {
+    let (x, y, z) = bin_xyz(b);
+    [
+        (x as isize - BIN_C) as f64 * BIN_W,
+        (y as isize - BIN_C) as f64 * BIN_W,
+        (z as isize - BIN_C) as f64 * BIN_W,
+    ]
+}
+
 #[inline(always)]
 pub(crate) fn fast_subcell(s: &Seg, b: usize) -> usize {
-    let bx = b % BIN_N;
-    let by = (b / BIN_N) % BIN_N;
-    let bz = b / (BIN_N * BIN_N);
-    let lo_x = (bx as isize - BIN_C) as f64 * BIN_W;
-    let lo_y = (by as isize - BIN_C) as f64 * BIN_W;
-    let lo_z = (bz as isize - BIN_C) as f64 * BIN_W;
-    let ix =
-        (((s.m[0] as f64 - lo_x) / BIN_W * FAST_SUBDIV_X as f64) as usize).min(FAST_SUBDIV_X - 1);
-    let iy =
-        (((s.m[1] as f64 - lo_y) / BIN_W * FAST_SUBDIV_Y as f64) as usize).min(FAST_SUBDIV_Y - 1);
-    let iz =
-        (((s.m[2] as f64 - lo_z) / BIN_W * FAST_SUBDIV_Z as f64) as usize).min(FAST_SUBDIV_Z - 1);
-    ix + FAST_SUBDIV_X * iy + FAST_SUBDIV_X * FAST_SUBDIV_Y * iz
+    let lo = bin_lo(b);
+    let sub =
+        |m: f32, lo: f64, n: usize| (((m as f64 - lo) / BIN_W * n as f64) as usize).min(n - 1);
+    sub(s.m[0], lo[0], FAST_SUBDIV_X)
+        + FAST_SUBDIV_X * sub(s.m[1], lo[1], FAST_SUBDIV_Y)
+        + FAST_SUBDIV_X * FAST_SUBDIV_Y * sub(s.m[2], lo[2], FAST_SUBDIV_Z)
 }
 
 /// Uniform bins over the cube of side BIN_N * BIN_W centred on the hole -
@@ -444,10 +419,7 @@ pub(crate) const BIN_C: isize = (BIN_N as isize) / 2;
 /// assign every cell in a 2x2x2 neighbourhood to a different frame.
 #[inline]
 pub(crate) fn fast_temporal_slot(bin: u32) -> u32 {
-    let b = bin as usize;
-    let x = b % BIN_N;
-    let y = (b / BIN_N) % BIN_N;
-    let z = b / (BIN_N * BIN_N);
+    let (x, y, z) = bin_xyz(bin as usize);
     match FAST_TEMPORAL_PHASES {
         2 => ((x ^ y ^ z) & 1) as u32,
         4 => (((x ^ z) & 1) | (((y ^ z) & 1) << 1)) as u32,
@@ -460,13 +432,8 @@ pub(crate) fn fast_temporal_slot(bin: u32) -> u32 {
 /// outer ribbon where one-bin latency is visually far less noticeable.
 #[inline]
 pub(crate) fn fast_temporal_scheduled(bin: u32, phase: u32) -> bool {
-    let b = bin as usize;
-    let x = b % BIN_N;
-    let y = (b / BIN_N) % BIN_N;
-    let z = b / (BIN_N * BIN_N);
-    let cx = x as isize - BIN_C;
-    let cy = y as isize - BIN_C;
-    let cz = z as isize - BIN_C;
+    let (x, y, z) = bin_xyz(bin as usize);
+    let (cx, cy, cz) = (x as isize - BIN_C, y as isize - BIN_C, z as isize - BIN_C);
     let inner = cx * cx + cy * cy + cz * cz <= 25;
     inner || fast_temporal_slot(bin) == phase
 }
@@ -474,10 +441,7 @@ pub(crate) fn fast_temporal_scheduled(bin: u32, phase: u32) -> bool {
 /// The bin a segment's midpoint falls in, clamped to the cube's edge.
 pub(crate) fn bin_of(s: &Seg) -> usize {
     let c = |m: f32| ((((m as f64) / BIN_W).floor() as isize) + BIN_C).clamp(0, BIN_N as isize - 1);
-    let x = c(s.m[0]);
-    let y = c(s.m[1]);
-    let z = c(s.m[2]);
-    (x + BIN_N as isize * (y + BIN_N as isize * z)) as usize
+    (c(s.m[0]) + BIN_N as isize * (c(s.m[1]) + BIN_N as isize * c(s.m[2]))) as usize
 }
 
 /// Sort the segments into their bins: count per bin, turn the counts into
@@ -593,118 +557,46 @@ pub(crate) fn deposit_one_impl<F, const FAST: bool>(
 {
     let erf_t = ERF_LUT.get_or_init(build_erf_lut);
     let params = GlowParams::new(gl);
-    let range = params.range;
-    let cell = |v: f64| (((v / BIN_W).floor() as isize) + BIN_C).clamp(0, BIN_N as isize - 1);
-    let (gx, gy, gz) = (cell(gl.p.x), cell(gl.p.y), cell(gl.p.z));
-    let last = BIN_N as isize - 1;
-
-    // `bin_of` indexes a segment by its midpoint. Reject a bin when its
-    // axis-aligned box cannot intersect the same radial shell as the glow.
-    // This is conservative (and therefore does not change the deposited
-    // image), but avoids walking the segment slice in most of the cube bins
-    // that the old rectangular neighbourhood included merely by shape.
-    let axis_bounds = |i: isize| {
-        if i == 0 || i == last {
-            // The bin index is clamped at the cube boundary. Recorded
-            // segments can consequently lie beyond the nominal edge.
-            (0.0, GLOW_R * GLOW_R)
-        } else {
-            let lo = (i - BIN_C) as f64 * BIN_W;
-            let hi = lo + BIN_W;
-            let lo2 = lo * lo;
-            let hi2 = hi * hi;
-            let min2 = if lo <= 0.0 && hi >= 0.0 {
-                0.0
-            } else {
-                lo2.min(hi2)
-            };
-            (min2, lo2.max(hi2))
-        }
-    };
-    let inner2 = params.inner2;
-    let outer2 = params.outer2;
-    let reach2 = params.reach2;
-    // The same conservative query, this time around the glow's actual
-    // position rather than around the hole. It removes corner bins from the
-    // rectangular neighbourhood before touching their segment slices.
-    let point_axis_min = |i: isize, p: f64| {
-        if i == 0 || i == last {
-            // Clamped edge bins may contain points beyond the nominal cube.
-            0.0
-        } else {
-            let lo = (i - BIN_C) as f64 * BIN_W;
-            let hi = lo + BIN_W;
-            if p < lo {
-                (p - lo) * (p - lo)
-            } else if p > hi {
-                (p - hi) * (p - hi)
-            } else {
-                0.0
-            }
-        }
-    };
-    let mut xdist = [0.0; BIN_N];
-    let mut ydist = [0.0; BIN_N];
-    let mut zdist = [0.0; BIN_N];
-    for i in 0..BIN_N {
-        xdist[i] = point_axis_min(i as isize, gl.p.x);
-        ydist[i] = point_axis_min(i as isize, gl.p.y);
-        zdist[i] = point_axis_min(i as isize, gl.p.z);
-    }
     // The Gaussian scale and the colour are glow-constant: fold them once
     // per glow instead of once per touched segment. Neither kernel needs a
     // further scale factor - the exact integral folds `gl.sig` in
     // analytically, the midpoint quadrature has none.
     let cs = gl.c;
-    for z in (gz - range).max(0)..=(gz + range).min(last) {
-        let (zmin, zmax) = axis_bounds(z);
-        for y in (gy - range).max(0)..=(gy + range).min(last) {
-            let (ymin, ymax) = axis_bounds(y);
-            for x in (gx - range).max(0)..=(gx + range).min(last) {
-                if xdist[x as usize] + ydist[y as usize] + zdist[z as usize] > reach2 {
-                    continue;
-                }
-                let (xmin, xmax) = axis_bounds(x);
-                if ymin + zmin + xmin > outer2 || ymax + zmax + xmax < inner2 {
-                    continue;
-                }
-                let b = (x + BIN_N as isize * (y + BIN_N as isize * z)) as usize;
-                for s in &segs[bin_off[b] as usize..bin_off[b + 1] as usize] {
-                    // cheap radial pre-reject: the glow lives in a shell
-                    // around the hole at its own radius. The squared form
-                    // avoids the square root the record used to pay just to
-                    // store an unsquared radius.
-                    let r2 = s.r2 as f64;
-                    if r2 < inner2 || r2 > outer2 {
-                        continue;
-                    }
-                    // The Gaussian never reaches mathematical zero. The
-                    // midpoint bound drops only tails below display
-                    // quantisation, before paying for the two erf lookups
-                    // and the exponential in the exact weight. The same
-                    // offset then feeds the integral itself.
-                    let (dmx, dmy, dmz) = (
-                        gl.p.x - s.m[0] as f64,
-                        gl.p.y - s.m[1] as f64,
-                        gl.p.z - s.m[2] as f64,
-                    );
-                    let dm2 = dmx * dmx + dmy * dmy + dmz * dmz;
-                    if dm2 > reach2 {
-                        continue;
-                    }
-                    // The exact kernel folds in `gl.sig` analytically; the
-                    // midpoint quadrature has no scale factor of its own, so
-                    // both paths just multiply their kernel by the colour.
-                    let e = if FAST {
-                        segment_glow_midpoint(dm2, params.inv2h, s)
-                    } else {
-                        segment_glow_weight_params(&params, s, erf_t, dmx, dmy, dmz)
-                    };
-                    out(s.px as usize, [cs[0] * e, cs[1] * e, cs[2] * e]);
-                }
+    visit_glow_bins(&params, |b| {
+        for s in &segs[bin_off[b] as usize..bin_off[b + 1] as usize] {
+            // cheap radial pre-reject: the glow lives in a shell
+            // around the hole at its own radius. The squared form
+            // avoids the square root the record used to pay just to
+            // store an unsquared radius.
+            let r2 = s.r2 as f64;
+            if r2 < params.inner2 || r2 > params.outer2 {
+                continue;
             }
+            // The Gaussian never reaches mathematical zero. The
+            // midpoint bound drops only tails below display
+            // quantisation, before paying for the two erf lookups
+            // and the exponential in the exact weight. The same
+            // offset then feeds the integral itself.
+            let (dmx, dmy, dmz) = (
+                params.p[0] - s.m[0] as f64,
+                params.p[1] - s.m[1] as f64,
+                params.p[2] - s.m[2] as f64,
+            );
+            let dm2 = dmx * dmx + dmy * dmy + dmz * dmz;
+            if dm2 > params.reach2 {
+                continue;
+            }
+            // The exact kernel folds in `gl.sig` analytically; the
+            // midpoint quadrature has no scale factor of its own, so
+            // both paths just multiply their kernel by the colour.
+            let e = if FAST {
+                segment_glow_midpoint(dm2, params.inv2h, s)
+            } else {
+                segment_glow_weight(&params, s, erf_t, dmx, dmy, dmz)
+            };
+            out(s.px as usize, [cs[0] * e, cs[1] * e, cs[2] * e]);
         }
-    }
+    });
 }
 
 /// Dispatch once per glow, so the hot segment loop is monomorphized: funnel
@@ -770,33 +662,23 @@ pub(crate) fn apply_fast_bin_delta(
     let Some((&seg_start, &seg_end)) = fast_off.get(b).zip(fast_off.get(b + 1)) else {
         return;
     };
-    let old_enabled = old.peak >= FAST_BIN_LOD_MIN;
-    let new_enabled = new.peak >= FAST_BIN_LOD_MIN;
-    let rows = &fast_segs[seg_start as usize..seg_end as usize];
-    match (old_enabled, new_enabled) {
-        (false, false) => {}
-        (false, true) => {
-            for fs in rows {
-                let sub = (fs.px_sub & FAST_SUB_MASK) as usize;
-                fast_accum[(fs.px_sub >> FAST_SUB_BITS) as usize] += new.field[sub] * fs.weight;
-            }
-        }
-        (true, false) => {
-            for fs in rows {
-                let sub = (fs.px_sub & FAST_SUB_MASK) as usize;
-                fast_accum[(fs.px_sub >> FAST_SUB_BITS) as usize] -= old.field[sub] * fs.weight;
-            }
-        }
-        (true, true) => {
-            let mut delta = [0.0f32; FAST_SUBCELLS];
-            for (i, value) in delta.iter_mut().enumerate() {
-                *value = new.field[i] - old.field[i];
-            }
-            for fs in rows {
-                let sub = (fs.px_sub & FAST_SUB_MASK) as usize;
-                fast_accum[(fs.px_sub >> FAST_SUB_BITS) as usize] += delta[sub] * fs.weight;
-            }
-        }
+    // A bin below the importance threshold contributes nothing at either end
+    // of the delta, so it is read as an all-zero source vector. When both ends
+    // are below it the row has no work at all and never touches the arena.
+    let (old_on, new_on) = (old.peak >= FAST_BIN_LOD_MIN, new.peak >= FAST_BIN_LOD_MIN);
+    if !old_on && !new_on {
+        return;
+    }
+    let zero = [0.0f32; FAST_SUBCELLS];
+    let old_f = if old_on { &old.field } else { &zero };
+    let new_f = if new_on { &new.field } else { &zero };
+    let mut delta = [0.0f32; FAST_SUBCELLS];
+    for (i, value) in delta.iter_mut().enumerate() {
+        *value = new_f[i] - old_f[i];
+    }
+    for fs in &fast_segs[seg_start as usize..seg_end as usize] {
+        let sub = (fs.px_sub & FAST_SUB_MASK) as usize;
+        fast_accum[(fs.px_sub >> FAST_SUB_BITS) as usize] += delta[sub] * fs.weight;
     }
 }
 
@@ -863,15 +745,7 @@ pub(crate) fn build_fast_bin(
     group_size: usize,
     exp_t: &[f32],
 ) -> FastBin {
-    let b = bin as usize;
-    let bx = b % BIN_N;
-    let by = (b / BIN_N) % BIN_N;
-    let bz = b / (BIN_N * BIN_N);
-    let lo = [
-        (bx as isize - BIN_C) as f64 * BIN_W,
-        (by as isize - BIN_C) as f64 * BIN_W,
-        (bz as isize - BIN_C) as f64 * BIN_W,
-    ];
+    let lo = bin_lo(bin as usize);
     let mut bits = mask;
     let mut out = FastBin::zero();
     while bits != 0 {
@@ -989,6 +863,20 @@ impl GlowCache {
     pub(crate) fn new() -> GlowCache {
         GlowCache::default()
     }
+
+    /// Forget the cached field of every listed bin. The slot itself survives
+    /// (the index map is the temporal cache), but a zeroed field with a zeroed
+    /// mask makes a later reappearance of the bin look new, so its rows are
+    /// added back instead of being silently diffed against stale values.
+    fn drop_fast_rows(&mut self, bins: &[u32]) {
+        for &bin in bins {
+            let slot = self.bin_field[bin as usize];
+            if slot != u32::MAX {
+                self.bin_fast[slot as usize] = FastBin::zero();
+                self.fast_masks[slot as usize] = 0;
+            }
+        }
+    }
 }
 
 /// Bound persistent fast-field slots so temporal coherence cannot turn a
@@ -1045,15 +933,7 @@ pub(crate) fn deposit_fast_glows(
         // old fast rows are already absent from the current active set, so a
         // dense clear is the simplest exact reset for their scalar result.
         cache.fast_accum.fill(0.0);
-        let zero = FastBin::zero();
-        for &bin in &previous_bins {
-            let slot = cache.bin_field[bin as usize];
-            if slot == u32::MAX {
-                continue;
-            }
-            cache.bin_fast[slot as usize] = zero;
-            cache.fast_masks[slot as usize] = 0;
-        }
+        cache.drop_fast_rows(&previous_bins);
         cache.fast_param_keys.clear();
         return;
     }
@@ -1089,25 +969,18 @@ pub(crate) fn deposit_fast_glows(
 
     if cache.active_bins.is_empty() {
         cache.fast_accum.fill(0.0);
-        let zero = FastBin::zero();
-        for &bin in &previous_bins {
-            let slot = cache.bin_field[bin as usize];
-            if slot == u32::MAX {
-                continue;
-            }
-            cache.bin_fast[slot as usize] = zero;
-            cache.fast_masks[slot as usize] = 0;
-        }
+        cache.drop_fast_rows(&previous_bins);
         cache.fast_temporal_phase = (cache.fast_temporal_phase + 1) % FAST_TEMPORAL_PHASES;
         return;
     }
 
     // If a moving source would grow the persistent cache past its budget,
     // discard old slots and rebuild the current working set. This bounds the
-    // long-running process instead of trading temporal coherence for a leak.
-    let persistent = cache.active_bins.len() <= FAST_FIELD_CACHE_MAX;
-    let cache_reset = !persistent
-        || cache.bin_fast.len().saturating_add(cache.active_bins.len()) > FAST_FIELD_CACHE_MAX;
+    // long-running process instead of trading temporal coherence for a leak:
+    // after a reset every active bin is a fresh slot, so the frame rebuilds
+    // exactly the working set it needs and no more.
+    let cache_reset =
+        cache.bin_fast.len().saturating_add(cache.active_bins.len()) > FAST_FIELD_CACHE_MAX;
     if cache_reset {
         // The old rows are no longer addressable after a reset. Start the
         // persistent output from zero and add the new working set below.
@@ -1115,22 +988,15 @@ pub(crate) fn deposit_fast_glows(
         cache.bin_field.fill(u32::MAX);
         cache.bin_fast.clear();
         cache.fast_masks.clear();
-    }
-    // All fast groups fit in one mask, so delta replay remains available
-    // whenever the persistent working-set budget allows it.
-    let use_delta = persistent;
-    if use_delta && !cache_reset {
+    } else {
         // A row that leaves the active set must be removed from the output
         // accumulator. Clear its cached field too, so reappearing in a later
         // frame is treated as a new row and gets added back.
         let zero = FastBin::zero();
         for &bin in &previous_bins {
             let b = bin as usize;
-            if cache.bin_glows[b] != 0 {
-                continue;
-            }
             let slot = cache.bin_field[b];
-            if slot == u32::MAX {
+            if cache.bin_glows[b] != 0 || slot == u32::MAX {
                 continue;
             }
             let old = cache.bin_fast[slot as usize];
@@ -1147,136 +1013,82 @@ pub(crate) fn deposit_fast_glows(
         }
     }
 
-    if persistent {
-        let mut dirty_bins = std::mem::take(&mut cache.dirty_bins);
-        let mut dirty_slots = std::mem::take(&mut cache.dirty_slots);
-        let mut dirty_fields = std::mem::take(&mut cache.dirty_fields);
-        dirty_bins.clear();
-        dirty_slots.clear();
-        for &bin in &cache.active_bins {
-            let b = bin as usize;
-            let mask = cache.bin_glows[b];
-            let new_slot = cache.bin_field[b] == u32::MAX;
-            let slot = if new_slot {
-                let slot = cache.bin_fast.len() as u32;
-                cache.bin_field[b] = slot;
-                cache.bin_fast.push(FastBin::zero());
-                cache.fast_masks.push(0);
-                slot
-            } else {
-                cache.bin_field[b]
-            };
-            let slot_i = slot as usize;
-            let mask_changed = cache.fast_masks[slot_i] != mask;
-            let moving = (mask & changed_fast_mask) != 0;
-            let scheduled =
-                !temporal_volume || fast_temporal_scheduled(bin, cache.fast_temporal_phase);
-            // A zeroed slot has no prior field to reuse. It must be built even
-            // on an unscheduled temporal phase; otherwise the first frame of
-            // a source can be silently omitted until its bin is scheduled.
-            let empty_slot = cache.fast_masks[slot_i] == 0 && cache.bin_fast[slot_i].peak == 0.0;
-            if new_slot
-                || empty_slot
-                || ((!temporal_volume || scheduled) && (mask_changed || moving))
-            {
-                dirty_bins.push(bin);
-                dirty_slots.push(slot_i as u32);
-            }
+    let mut dirty_bins = std::mem::take(&mut cache.dirty_bins);
+    let mut dirty_slots = std::mem::take(&mut cache.dirty_slots);
+    let mut dirty_fields = std::mem::take(&mut cache.dirty_fields);
+    dirty_bins.clear();
+    dirty_slots.clear();
+    for &bin in &cache.active_bins {
+        let b = bin as usize;
+        let mask = cache.bin_glows[b];
+        let new_slot = cache.bin_field[b] == u32::MAX;
+        let slot = if new_slot {
+            let slot = cache.bin_fast.len() as u32;
+            cache.bin_field[b] = slot;
+            cache.bin_fast.push(FastBin::zero());
+            cache.fast_masks.push(0);
+            slot
+        } else {
+            cache.bin_field[b]
+        } as usize;
+        let mask_changed = cache.fast_masks[slot] != mask;
+        let moving = (mask & changed_fast_mask) != 0;
+        let scheduled = !temporal_volume || fast_temporal_scheduled(bin, cache.fast_temporal_phase);
+        // A zeroed slot has no prior field to reuse. It must be built even
+        // on an unscheduled temporal phase; otherwise the first frame of
+        // a source can be silently omitted until its bin is scheduled.
+        let empty_slot = cache.fast_masks[slot] == 0 && cache.bin_fast[slot].peak == 0.0;
+        if new_slot || empty_slot || (scheduled && (mask_changed || moving)) {
+            dirty_bins.push(bin);
+            dirty_slots.push(slot as u32);
         }
+    }
 
-        // Funnel groups are broad, low-contrast midpoint primitives. Rebuild
-        // only dirty fields; the existing bin worker splitter still
-        // parallelizes the misses without locks, while hits are just a slot
-        // lookup.
-        if !dirty_bins.is_empty() {
-            // Grow-only scratch: `build_fast_fields` overwrites every entry
-            // it is given, so a steady-state frame must not pay a zero-fill.
-            // The capacity/len settle at the working-set maximum.
-            if dirty_fields.len() < dirty_bins.len() {
-                dirty_fields.resize(dirty_bins.len(), FastBin::zero());
-            }
-            let n = dirty_bins.len();
-            build_fast_fields(
-                &dirty_bins,
-                &cache.bin_glows,
-                params,
-                group_size,
-                exp_t,
-                &mut dirty_fields[..n],
-                par,
-                nthreads,
-            );
-            for i in 0..dirty_bins.len() {
-                let bin = dirty_bins[i];
-                let slot = dirty_slots[i] as usize;
-                let field = dirty_fields[i];
-                let old_field = cache.bin_fast[slot];
-                if use_delta {
-                    apply_fast_bin_delta(
-                        bin,
-                        &old_field,
-                        &field,
-                        &cache.fast_segs,
-                        &cache.fast_off,
-                        &mut cache.fast_accum,
-                    );
-                }
-                cache.bin_fast[slot] = field;
-                cache.fast_masks[slot] = cache.bin_glows[bin as usize];
-            }
+    // Funnel groups are broad, low-contrast midpoint primitives. Rebuild
+    // only dirty fields; the existing bin worker splitter still
+    // parallelizes the misses without locks, while hits are just a slot
+    // lookup.
+    if !dirty_bins.is_empty() {
+        // Grow-only scratch: `build_fast_fields` overwrites every entry
+        // it is given, so a steady-state frame must not pay a zero-fill.
+        // The capacity/len settle at the working-set maximum.
+        if dirty_fields.len() < dirty_bins.len() {
+            dirty_fields.resize(dirty_bins.len(), FastBin::zero());
         }
-        cache.dirty_bins = dirty_bins;
-        cache.dirty_slots = dirty_slots;
-        cache.dirty_fields = dirty_fields;
-    } else {
-        // The active set itself is larger than the persistent cache budget.
-        // Use a bounded working set for this frame and release it after the
-        // scalar replay instead of allowing the cache to grow unbounded.
-        cache.fast_accum.fill(0.0);
-        cache
-            .bin_fast
-            .resize(cache.active_bins.len(), FastBin::zero());
-        for (i, &bin) in cache.active_bins.iter().enumerate() {
-            cache.bin_field[bin as usize] = i as u32;
-        }
+        let n = dirty_bins.len();
         build_fast_fields(
-            &cache.active_bins,
+            &dirty_bins,
             &cache.bin_glows,
             params,
             group_size,
             exp_t,
-            &mut cache.bin_fast,
+            &mut dirty_fields[..n],
             par,
             nthreads,
         );
-        let zero = FastBin::zero();
-        for (i, &bin) in cache.active_bins.iter().enumerate() {
+        for ((&bin, &slot), &field) in dirty_bins.iter().zip(&dirty_slots).zip(&dirty_fields[..n]) {
+            let slot = slot as usize;
             apply_fast_bin_delta(
                 bin,
-                &zero,
-                &cache.bin_fast[i],
+                &cache.bin_fast[slot],
+                &field,
                 &cache.fast_segs,
                 &cache.fast_off,
                 &mut cache.fast_accum,
             );
+            cache.bin_fast[slot] = field;
+            cache.fast_masks[slot] = cache.bin_glows[bin as usize];
         }
     }
+    cache.dirty_bins = dirty_bins;
+    cache.dirty_slots = dirty_slots;
+    cache.dirty_fields = dirty_fields;
 
-    // Persistent rows have already applied their deltas above. A bounded
-    // working set used the same direct replay with a zero old field.
+    // Every row has already applied its delta to the persistent accumulator.
     merge_fast_accum(&cache.fast_accum, &mut cache.st, &mut cache.lit);
 
-    for i in 0..cache.active_bins.len() {
-        let b = cache.active_bins[i] as usize;
-        cache.bin_glows[b] = 0;
-    }
-    if !persistent {
-        for &bin in &cache.active_bins {
-            cache.bin_field[bin as usize] = u32::MAX;
-        }
-        cache.bin_fast.clear();
-        cache.fast_masks.clear();
-        cache.active_bins.clear();
+    for &bin in &cache.active_bins {
+        cache.bin_glows[bin as usize] = 0;
     }
     cache.fast_temporal_phase = (cache.fast_temporal_phase + 1) % FAST_TEMPORAL_PHASES;
 }

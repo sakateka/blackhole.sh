@@ -288,7 +288,15 @@ fn gaussian_segment_integral_matches_numerical_quadrature() {
         }
         numerical *= (p1 - p0).len() / n as f64 * seg.tr as f64;
 
-        let analytic = segment_glow_weight(&glow, &seg, erf_t);
+        let params = GlowParams::new(&glow);
+        let analytic = segment_glow_weight(
+            &params,
+            &seg,
+            erf_t,
+            glow.p.x - seg.m[0] as f64,
+            glow.p.y - seg.m[1] as f64,
+            glow.p.z - seg.m[2] as f64,
+        );
         let error = (analytic - numerical).abs();
         assert!(
             error < 1e-6,
