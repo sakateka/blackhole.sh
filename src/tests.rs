@@ -23,6 +23,22 @@ fn test_stars(sc: f64, speed: f64, p: V3) -> Stars {
     stars
 }
 
+/// A small single-threaded render target: every frame test wants the same
+/// tiny grid, and only the funnel profile differs.
+fn small_opt(funnel: FunnelMode) -> Opt {
+    Opt {
+        funnel,
+        color: false,
+        cols: 40,
+        rows: 20,
+        tpw: 80,
+        tph: 80,
+        rays: 40_000,
+        threads: 1,
+        ..Opt::default()
+    }
+}
+
 fn evolve(mut stars: Stars, total: f64, step: f64) -> Stars {
     let mut elapsed = 0.0;
     while elapsed < total - 1e-12 {
@@ -68,36 +84,8 @@ fn empty_glow_frame_clears_previous_deposition() {
 
 #[test]
 fn empty_scene_is_shaded_and_responds_to_tilt() {
-    let mut o = Opt {
-        mode: Mode::Ascii,
-        funnel: FunnelMode::Current,
-        fps: 30.0,
-        zoom: 1.0,
-        speed: 1.0,
-        orbit: 0.0,
-        azi: 0.0,
-        tilt: CAM_TILT,
-        shift: 0.0,
-        color: false,
-        cols: 40,
-        rows: 20,
-        tpw: 80,
-        tph: 80,
-        rays: 40_000,
-        threads: 1,
-        one_shot: None,
-        star: false,
-        big_star: false,
-        super_star: false,
-        origin: None,
-        star_speed: None,
-        ramp: " .·:;+=*xX#%@█".chars().collect(),
-    };
-    let mut frame = Frame {
-        w: 0,
-        h: 0,
-        px: Vec::new(),
-    };
+    let mut o = small_opt(FunnelMode::Current);
+    let mut frame = Frame::default();
     let mut cache = GeoCache::new();
 
     render_frame(&o, 0.0, &mut frame, &mut cache, &[]);
@@ -124,31 +112,7 @@ fn empty_scene_is_shaded_and_responds_to_tilt() {
 
 #[test]
 fn fast_delta_tracks_source_motion_and_clear() {
-    let o = Opt {
-        mode: Mode::Ascii,
-        funnel: FunnelMode::Spiral,
-        fps: 30.0,
-        zoom: 1.0,
-        speed: 1.0,
-        orbit: 0.0,
-        azi: 0.0,
-        tilt: CAM_TILT,
-        shift: 0.0,
-        color: false,
-        cols: 40,
-        rows: 20,
-        tpw: 80,
-        tph: 80,
-        rays: 40_000,
-        threads: 1,
-        one_shot: None,
-        star: false,
-        big_star: false,
-        super_star: false,
-        origin: None,
-        star_speed: None,
-        ramp: " .·:;+=*xX#%@█".chars().collect(),
-    };
+    let o = small_opt(FunnelMode::Spiral);
     let glow = |x| {
         vec![Glow {
             p: V3::new(x, 0.2, 0.0),
@@ -159,21 +123,13 @@ fn fast_delta_tracks_source_motion_and_clear() {
     };
     let first = glow(2.8);
     let moved = glow(3.1);
-    let mut delta_frame = Frame {
-        w: 0,
-        h: 0,
-        px: Vec::new(),
-    };
+    let mut delta_frame = Frame::default();
     let mut delta_cache = GeoCache::new();
     render_frame(&o, 0.0, &mut delta_frame, &mut delta_cache, &first);
     assert!(delta_cache.glow.fast_accum.iter().any(|&e| e > 0.0));
     render_frame(&o, 1.0, &mut delta_frame, &mut delta_cache, &moved);
 
-    let mut fresh_frame = Frame {
-        w: 0,
-        h: 0,
-        px: Vec::new(),
-    };
+    let mut fresh_frame = Frame::default();
     let mut fresh_cache = GeoCache::new();
     render_frame(&o, 1.0, &mut fresh_frame, &mut fresh_cache, &moved);
     let max_error = delta_frame
@@ -395,26 +351,14 @@ fn render_frame_throughput() {
         mode: Mode::Sixel,
         funnel: FunnelMode::Spiral,
         fps: 240.0,
-        zoom: 1.0,
-        speed: 1.0,
-        orbit: 0.0,
-        azi: 0.0,
-        tilt: CAM_TILT,
-        shift: 0.0,
-        color: true,
         cols: 80,
         rows: 24,
         tpw: 800,
         tph: 480,
         rays: 200_000,
         threads: 1,
-        one_shot: None,
-        star: false,
-        big_star: false,
         super_star: true,
-        origin: None,
-        star_speed: None,
-        ramp: " .·:;+=*xX#%@█".chars().collect(),
+        ..Opt::default()
     };
     let mut stars = Stars::new();
     stars.spawn_super(None, 0.0, o.tilt, FunnelMode::Spiral);
@@ -423,11 +367,7 @@ fn render_frame_throughput() {
     // and source list, so variants are compared at identical state.
     stars.advance(256.0);
     let glows = glow_list(&stars, 0.0);
-    let mut frame = Frame {
-        w: 0,
-        h: 0,
-        px: Vec::new(),
-    };
+    let mut frame = Frame::default();
     let mut cache = GeoCache::new();
     cache.prime(&o);
     render_frame(&o, 123.0, &mut frame, &mut cache, &glows);
@@ -632,8 +572,8 @@ fn named_origins_match_screen_sides() {
 
 #[test]
 fn tidal_profile_uses_dense_sheared_debris() {
-    assert!(FunnelMode::Tidal.shed_weight() <= FunnelMode::Current.shed_weight());
-    assert!(FunnelMode::Tidal.stream_group() <= FunnelMode::Current.stream_group());
+    assert!(FunnelMode::Tidal.profile().shed_w <= FunnelMode::Current.profile().shed_w);
+    assert!(FunnelMode::Tidal.profile().group <= FunnelMode::Current.profile().group);
     assert!(FunnelMode::Tidal.stream_gain(2.0) < tide(2.0));
 
     let mut stars = Stars::new();
@@ -659,8 +599,8 @@ fn tidal_glow_splits_separated_or_incomplete_groups() {
         group: 0,
         age: 0.0,
         life: SUPER_STREAM_LIFE,
-        drag: FunnelMode::Tidal.stream_drag(),
-        bri: FunnelMode::Tidal.stream_brightness(),
+        drag: FunnelMode::Tidal.profile().drag,
+        bri: FunnelMode::Tidal.profile().bri,
         sig: STREAM_SIG,
         fun: true,
         funnel: FunnelMode::Tidal,

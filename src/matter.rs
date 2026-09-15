@@ -77,21 +77,11 @@ pub(crate) const SUPER_SHED_RATE: f64 = 0.00045;
 /// The simulation keeps a tiny numerical core, but it is no longer rendered
 /// as a star once the donor has been drained.
 pub(crate) const SUPER_MIN_MASS: f64 = 0.05;
-/// mass (and glow weight) of one shed parcel, and how many may be in
-/// flight at once. Smaller parcels make the visible ribbon denser without
-/// increasing the number of live glow deposits (they are grouped below).
+/// mass (and glow weight) of one shed parcel. Smaller parcels make the
+/// visible ribbon denser without increasing the number of live glow deposits
+/// (the profile table below groups neighbours into one).
 pub(crate) const SUPER_SHED_W: f64 = 0.0002;
-pub(crate) const SUPER_STREAM_MAX: usize = 160;
-/// Number of neighbouring funnel parcels represented by one deposited glow.
-/// Keeping this small preserves the shape while avoiding a full-grid deposit
-/// for every microscopic parcel.
-pub(crate) const SUPER_STREAM_GROUP: usize = 4;
-/// The tidal profile is a debris stream, not a set of luminous bullets. Its
-/// sheared launch distribution and bounded grouping keep the mass distribution
-/// visually continuous while retaining the same total transfer rate.
 pub(crate) const TIDAL_SHED_W: f64 = 0.0002;
-pub(crate) const TIDAL_STREAM_MAX: usize = 160;
-pub(crate) const TIDAL_STREAM_GROUP: usize = 4;
 pub(crate) const TIDAL_STREAM_BRI: f64 = 260.0;
 /// A grouped tidal glow is only a good approximation while its parcels are
 /// near one another. Once they occupy separate orbital branches, gradually
@@ -171,6 +161,25 @@ pub(crate) struct Trail {
     pub(crate) v: V3,
 }
 
+/// Advance one ballistic parcel through the static pseudo-potential, taking
+/// finer steps near the hole where the orbit turns fastest. Returns false once
+/// it has crossed the horizon. Trail parcels and shed stream particles differ
+/// only in how hard they couple to the field, so they share this integrator.
+fn drift(p: &mut V3, v: &mut V3, mut dt: f64, gm: f64, drag: f64) -> bool {
+    while dt > 1e-9 {
+        let r = p.len();
+        let h = (if r < 3.0 { 0.004_f64 } else { 0.02_f64 }).min(dt);
+        *v = *v + Infall::acc(*p, gm) * h;
+        *v = *v * (1.0 - drag * h);
+        *p = *p + *v * h;
+        dt -= h;
+        if p.len() <= INFALL_SWALLOW {
+            return false;
+        }
+    }
+    true
+}
+
 impl Trail {
     pub(crate) fn shed(p: V3, v: V3) -> Trail {
         let radial = p.norm();
@@ -184,19 +193,8 @@ impl Trail {
 
     /// Advance one frame-sized slice, subdividing it near the horizon.
     /// Returns false once this parcel has been swallowed.
-    pub(crate) fn advance(&mut self, mut dt: f64, gm: f64) -> bool {
-        while dt > 1e-9 {
-            let r = self.p.len();
-            let h = (if r < 3.0 { 0.004_f64 } else { 0.02_f64 }).min(dt);
-            self.v = self.v + Infall::acc(self.p, gm) * h;
-            self.v = self.v * (1.0 - INFALL_TRAIL_DRAG * h);
-            self.p = self.p + self.v * h;
-            dt -= h;
-            if self.p.len() <= INFALL_SWALLOW {
-                return false;
-            }
-        }
-        true
+    pub(crate) fn advance(&mut self, dt: f64, gm: f64) -> bool {
+        drift(&mut self.p, &mut self.v, dt, gm, INFALL_TRAIL_DRAG)
     }
 }
 
@@ -334,7 +332,10 @@ impl Infall {
             }
             if self.alive && self.sc > 1.5 {
                 let (w0, cap, fun) = if self.sc > 5.5 {
-                    (self.funnel.shed_weight(), self.funnel.stream_cap(), true)
+                    {
+                        let fp = self.funnel.profile();
+                        (fp.shed_w, fp.cap, true)
+                    }
                 } else {
                     (0.02, STREAM_MAX, false)
                 };
@@ -351,7 +352,7 @@ impl Infall {
                         let r = self.p.len();
                         let vc = (INFALL_GM * r).sqrt() / (r - RS);
                         let rad = self.p.norm();
-                        let (fun_f, fun_g) = self.funnel.launch_factors();
+                        let (fun_f, fun_g) = self.funnel.profile().launch;
                         let tangent = V3::new(0.0, 1.0, 0.0).cross(rad);
                         // top/bottom origins are parallel to world-up; use
                         // world-x there so the funnel still has a tangent
@@ -401,19 +402,19 @@ impl Infall {
                         age: 0.0,
                         life: if fun { SUPER_STREAM_LIFE } else { STREAM_LIFE },
                         drag: if fun {
-                            self.funnel.stream_drag()
+                            self.funnel.profile().drag
                         } else {
                             INFALL_DRAG
                         },
                         bri: if fun {
-                            self.funnel.stream_brightness()
+                            self.funnel.profile().bri
                         } else {
                             STREAM_BRI
                         },
                         sig: STREAM_SIG,
                         fun,
                         funnel: self.funnel,
-                        group: (self.ns - 1) / self.funnel.stream_group() as u64,
+                        group: (self.ns - 1) / self.funnel.profile().group as u64,
                     });
                 }
             }
@@ -457,18 +458,7 @@ impl Stream {
         let cooled = dt >= remaining;
         dt = dt.min(remaining);
         self.age += dt;
-        while dt > 1e-9 {
-            let r = self.p.len();
-            let h = (if r < 3.0_f64 { 0.004_f64 } else { 0.02_f64 }).min(dt);
-            self.v = self.v + Infall::acc(self.p, gm) * h;
-            self.v = self.v * (1.0 - self.drag * h);
-            self.p = self.p + self.v * h;
-            dt -= h;
-            if self.p.len() <= INFALL_SWALLOW {
-                return false;
-            }
-        }
-        !cooled
+        drift(&mut self.p, &mut self.v, dt, gm, self.drag) && !cooled
     }
 }
 
@@ -628,6 +618,14 @@ impl Stars {
     }
 }
 
+/// How brightly one funnel parcel shines right now: its remaining life, the
+/// profile's tidal brightening, and the fade that keeps a swallowed parcel
+/// from vanishing at full strength on a single frame.
+fn parcel_weight(stm: &Stream) -> f64 {
+    let b = 1.0 - stm.age / stm.life;
+    stm.bri * stm.w * b * stm.funnel.stream_gain(stm.p.len()) * funnel_horizon_fade(stm.p.len())
+}
+
 /// The frame's glow list: heads, trails and any remnant, rotated from the
 /// world frame into the trace frame - the same rotation the shading undoes
 /// when it re-looks-up the sky for an orbiting camera.
@@ -672,9 +670,10 @@ pub(crate) fn glow_list(st: &Stars, orb: f64) -> Vec<Glow> {
                 // so the funnel visibly grows out of the star instead of
                 // beginning as a disconnected bead.
                 let radial = inf.p.norm();
-                let stretch_len = inf.funnel.stretch_len() * mass_scale;
-                for i in 0..inf.funnel.stretch_n() {
-                    let u = (i + 1) as f64 / inf.funnel.stretch_n() as f64;
+                let fp = inf.funnel.profile();
+                let stretch_len = fp.stretch_len * mass_scale;
+                for i in 0..fp.stretch_n {
+                    let u = (i + 1) as f64 / fp.stretch_n as f64;
                     let distance = 0.65 * mass_scale + stretch_len * u;
                     let p = inf.p - radial * distance;
                     let lobe_w = w * inf.funnel.stretch_weight(u);
@@ -728,7 +727,7 @@ pub(crate) fn glow_list(st: &Stars, orb: f64) -> Vec<Glow> {
         // and make the entire visible line jump sideways.
         let mut end = si + 1;
         while end < st.streams.len()
-            && end - si < first.funnel.stream_group()
+            && end - si < first.funnel.profile().group
             && st.streams[end].fun
             && st.streams[end].group == first.group
         {
@@ -743,7 +742,7 @@ pub(crate) fn glow_list(st: &Stars, orb: f64) -> Vec<Glow> {
         }
         let split_factor = if first.funnel != FunnelMode::Tidal {
             0.0
-        } else if group.len() < first.funnel.stream_group()
+        } else if group.len() < first.funnel.profile().group
             || group
                 .iter()
                 .any(|stm| funnel_horizon_fade(stm.p.len()) < 0.5)
@@ -762,9 +761,7 @@ pub(crate) fn glow_list(st: &Stars, orb: f64) -> Vec<Glow> {
         let mut sig2 = 0.0;
         let mut second_moment = 0.0;
         for stm in group {
-            let b = 1.0 - stm.age / stm.life;
-            let horizon = funnel_horizon_fade(stm.p.len());
-            let w = stm.bri * stm.w * b * stm.funnel.stream_gain(stm.p.len()) * horizon;
+            let w = parcel_weight(stm);
             let sig = stm.funnel.stream_sig(stm.p.len());
             weight += w;
             position = position + stm.p * w;
@@ -802,10 +799,7 @@ pub(crate) fn glow_list(st: &Stars, orb: f64) -> Vec<Glow> {
             // own position instead of letting a horizon fade move one large
             // weighted centroid across the frame.
             for stm in group {
-                let b = 1.0 - stm.age / stm.life;
-                let horizon = funnel_horizon_fade(stm.p.len());
-                let w = stm.bri * stm.w * b * stm.funnel.stream_gain(stm.p.len()) * horizon;
-                let w = w * split_factor;
+                let w = parcel_weight(stm) * split_factor;
                 if w > 0.0 {
                     g.push(Glow {
                         p: rot(stm.p),
@@ -832,109 +826,96 @@ pub(crate) fn glow_list(st: &Stars, orb: f64) -> Vec<Glow> {
 }
 
 // Funnel physics belongs with the matter simulation, not CLI parsing.
+
+/// Everything the three funnel profiles disagree about, in one record each:
+/// launch speed as a fraction of the local circular speed (tangential,
+/// inward), the simulation parcel mass / pool cap / parcels per deposited
+/// glow, the drag and emissivity of that parcel, the coefficient of its
+/// (RS/r)^2 brightening, the gaussian radius at the spout and at the throat,
+/// and the donor's envelope lobe (length, sample count, weight at root and
+/// tip). Ten parallel `match` arms used to hold the same numbers; the three
+/// radius-dependent formulas below are shared and read their coefficients
+/// from here.
+pub(crate) struct FunnelProfile {
+    pub(crate) launch: (f64, f64),
+    pub(crate) shed_w: f64,
+    pub(crate) cap: usize,
+    pub(crate) group: usize,
+    pub(crate) drag: f64,
+    pub(crate) bri: f64,
+    pub(crate) gain: f64,
+    pub(crate) sig: (f64, f64),
+    pub(crate) stretch_len: f64,
+    pub(crate) stretch_n: usize,
+    pub(crate) stretch_w: (f64, f64),
+}
+
+/// The original almost-tangential funnel, preserved exactly.
+const FUNNEL_CURRENT: FunnelProfile = FunnelProfile {
+    launch: (SUPER_FUN_F, SUPER_FUN_G),
+    shed_w: SUPER_SHED_W,
+    cap: 160,
+    group: 4,
+    drag: SUPER_STREAM_DRAG,
+    bri: SUPER_STREAM_BRI,
+    gain: 9.0,
+    sig: (SUPER_SIG_TIP, SUPER_SIG_ROOT),
+    stretch_len: SUPER_STRETCH_LEN,
+    stretch_n: SUPER_STRETCH_N,
+    stretch_w: (0.46, 0.10),
+};
+
+/// A debris stream, not a row of luminous bullets: it keeps more of the
+/// donor's orbital momentum (so it curves around the hole instead of reading
+/// as a nozzle aimed at it), stays mostly ballistic, shines less per particle
+/// at the same transfer rate, brightens gently rather than pulsing at
+/// pericentre, and extends the envelope only briefly so the stream itself is
+/// the visible continuation.
+const FUNNEL_TIDAL: FunnelProfile = FunnelProfile {
+    launch: (0.62, 0.32),
+    shed_w: TIDAL_SHED_W,
+    drag: 0.003,
+    bri: TIDAL_STREAM_BRI,
+    gain: 3.0,
+    sig: (0.38, 1.10),
+    stretch_len: 2.8,
+    stretch_n: 6,
+    stretch_w: (0.22, 0.04),
+    ..FUNNEL_CURRENT
+};
+
+/// Nearly circular launch: the stream wraps for longer before the drag brings
+/// it in, and its short donor lobe must not hide that wrap.
+const FUNNEL_SPIRAL: FunnelProfile = FunnelProfile {
+    launch: (0.98, 0.04),
+    sig: (0.42, 0.95),
+    stretch_len: 2.8,
+    stretch_n: 6,
+    ..FUNNEL_CURRENT
+};
+
 impl FunnelMode {
-    /// Fractions of the local circular speed: tangential and inward radial.
-    pub(crate) fn launch_factors(self) -> (f64, f64) {
+    pub(crate) fn profile(self) -> &'static FunnelProfile {
         match self {
-            // Preserve the original almost-tangential funnel exactly.
-            FunnelMode::Current => (SUPER_FUN_F, SUPER_FUN_G),
-            // A tidal stream keeps more of the star's orbital momentum. It
-            // therefore curves around the hole instead of looking like a
-            // nozzle aimed straight at it.
-            FunnelMode::Tidal => (0.62, 0.32),
-            // Nearly circular launch: the stream spends longer wrapping
-            // around the hole before the drag brings it in.
-            FunnelMode::Spiral => (0.98, 0.04),
+            FunnelMode::Current => &FUNNEL_CURRENT,
+            FunnelMode::Tidal => &FUNNEL_TIDAL,
+            FunnelMode::Spiral => &FUNNEL_SPIRAL,
         }
     }
 
-    /// Keep the simulation parcel size bounded; the tidal profile gets its
-    /// smooth appearance from launch shear and grouped spatial variance, not
-    /// from multiplying the number of render sources.
-    pub(crate) fn shed_weight(self) -> f64 {
-        match self {
-            FunnelMode::Tidal => TIDAL_SHED_W,
-            FunnelMode::Current | FunnelMode::Spiral => SUPER_SHED_W,
-        }
-    }
-
-    pub(crate) fn stream_cap(self) -> usize {
-        match self {
-            FunnelMode::Tidal => TIDAL_STREAM_MAX,
-            FunnelMode::Current | FunnelMode::Spiral => SUPER_STREAM_MAX,
-        }
-    }
-
-    pub(crate) fn stream_group(self) -> usize {
-        match self {
-            FunnelMode::Tidal => TIDAL_STREAM_GROUP,
-            FunnelMode::Current | FunnelMode::Spiral => SUPER_STREAM_GROUP,
-        }
-    }
-
-    /// Tidal debris is mostly ballistic; the other profiles use the original
-    /// stronger coupling so their deliberately compact funnels settle inward.
-    pub(crate) fn stream_drag(self) -> f64 {
-        match self {
-            FunnelMode::Tidal => 0.003,
-            FunnelMode::Current | FunnelMode::Spiral => SUPER_STREAM_DRAG,
-        }
-    }
-
-    /// Lower per-particle emissivity prevents the debris from reading as a
-    /// set of energy bolts while keeping its total luminosity tied to the
-    /// same mass-transfer rate.
-    pub(crate) fn stream_brightness(self) -> f64 {
-        match self {
-            FunnelMode::Tidal => TIDAL_STREAM_BRI,
-            FunnelMode::Current | FunnelMode::Spiral => SUPER_STREAM_BRI,
-        }
-    }
-
-    /// A real tidal stream can shock and brighten near pericentre, but it
-    /// should not have the very sharp inverse-square pulse used by the
-    /// theatrical funnel profiles.
     pub(crate) fn stream_gain(self, radius: f64) -> f64 {
-        match self {
-            FunnelMode::Tidal => 1.0 + 3.0 * (RS / radius) * (RS / radius),
-            FunnelMode::Current | FunnelMode::Spiral => tide(radius),
-        }
+        1.0 + self.profile().gain * (RS / radius) * (RS / radius)
     }
 
     /// Gaussian radius along the funnel, wider at the donor than at the tip.
     pub(crate) fn stream_sig(self, radius: f64) -> f64 {
-        let fraction = (radius / SUPER_PARK_R).clamp(0.0, 1.0);
-        match self {
-            FunnelMode::Current => mix(SUPER_SIG_TIP, SUPER_SIG_ROOT, fraction),
-            FunnelMode::Tidal => mix(0.38, 1.10, fraction),
-            FunnelMode::Spiral => mix(0.42, 0.95, fraction),
-        }
-    }
-
-    /// The direct donor lobe should not hide the spiral profile. The tidal
-    /// profile gets only a short, dim envelope extension; its debris stream
-    /// should be the visible continuation rather than a straight beam.
-    pub(crate) fn stretch_len(self) -> f64 {
-        match self {
-            FunnelMode::Current => SUPER_STRETCH_LEN,
-            FunnelMode::Tidal => 2.8,
-            FunnelMode::Spiral => 2.8,
-        }
-    }
-
-    pub(crate) fn stretch_n(self) -> usize {
-        match self {
-            FunnelMode::Current => SUPER_STRETCH_N,
-            FunnelMode::Tidal => 6,
-            FunnelMode::Spiral => 6,
-        }
+        let (tip, root) = self.profile().sig;
+        mix(tip, root, (radius / SUPER_PARK_R).clamp(0.0, 1.0))
     }
 
     pub(crate) fn stretch_weight(self, u: f64) -> f64 {
-        match self {
-            FunnelMode::Current | FunnelMode::Spiral => mix(0.46, 0.10, u),
-            FunnelMode::Tidal => mix(0.22, 0.04, u),
-        }
+        let (root, tip) = self.profile().stretch_w;
+        mix(root, tip, u)
     }
 }
 

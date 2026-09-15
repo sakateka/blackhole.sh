@@ -401,6 +401,16 @@ pub(crate) struct Cross {
     pub(crate) rr: f64,
 }
 
+impl Cross {
+    /// A crossing slot that has not been filled in yet.
+    pub(crate) const ZERO: Cross = Cross {
+        phi: 0.0,
+        om: 0.0,
+        rr: 0.0,
+        em: [0.0; 3],
+    };
+}
+
 /// Cached geometry of one pixel: where its ray crosses the disk, and the sky
 /// behind it (None = captured or stuck near the photon sphere - either way no
 /// sky shows). `esc` keeps the un-rotated escape direction so an orbiting
@@ -427,12 +437,7 @@ impl Geo {
             sky: None,
             esc: V3::new(0.0, 0.0, 0.0),
             n: 0,
-            cr: [Cross {
-                phi: 0.0,
-                om: 0.0,
-                rr: 0.0,
-                em: [0.0; 3],
-            }; 3],
+            cr: [Cross::ZERO; 3],
         }
     }
 }
@@ -529,34 +534,20 @@ pub(crate) fn trace_geo(
     let mut a = accel(p, h2);
     let mut tr = 1.0f64; // remaining transmittance
     let mut n = 0u8;
-    let mut cr = [Cross {
-        phi: 0.0,
-        om: 0.0,
-        rr: 0.0,
-        em: [0.0; 3],
-    }; 3];
+    let mut cr = [Cross::ZERO; 3];
+    // the escape direction, once the ray is free again; None means the ray
+    // never got away - swallowed, or still circling when the steps ran out
+    let mut escaped = None;
 
     for _ in 0..MAX_STEPS {
         let r = p.len();
         if r <= RS {
             // swallowed: this pixel is the shadow
-            *out = Geo {
-                sky: None,
-                esc: V3::new(0.0, 0.0, 0.0),
-                n,
-                cr,
-            };
-            return;
+            break;
         }
         if r > ESCAPE && p.dot(v) > 0.0 {
-            let esc = v.norm();
-            *out = Geo {
-                sky: Some(stars(esc, ppc0)),
-                esc,
-                n,
-                cr,
-            };
-            return;
+            escaped = Some(v.norm());
+            break;
         }
         // adaptive step: fine near the hole, coarse far away. The cap may be
         // generous - out there the orbit is straight and only the sky lookup
@@ -615,10 +606,11 @@ pub(crate) fn trace_geo(
         v = vn;
         a = an;
     }
-    // ran out of steps circling the photon sphere: no sky behind this pixel
+    // no escape direction (swallowed, or still circling the photon sphere
+    // when the steps ran out) means no sky shows behind this pixel
     *out = Geo {
-        sky: None,
-        esc: V3::new(0.0, 0.0, 0.0),
+        sky: escaped.map(|esc| stars(esc, ppc0)),
+        esc: escaped.unwrap_or(V3::new(0.0, 0.0, 0.0)),
         n,
         cr,
     };

@@ -105,33 +105,41 @@ pub(crate) fn num(args: &[String], i: &mut usize) -> f64 {
         .unwrap_or(f64::NAN)
 }
 
+/// The scene before any argument is read. `cols`/`rows` of zero mean "ask the
+/// terminal", which `parse_opt` resolves once the overrides are known.
+impl Default for Opt {
+    fn default() -> Opt {
+        Opt {
+            mode: Mode::Ascii,
+            funnel: FunnelMode::Current,
+            fps: 30.0,
+            zoom: 1.0,
+            speed: 1.0,
+            orbit: 0.0,
+            azi: 0.0,
+            tilt: CAM_TILT,
+            shift: 0.0,
+            color: true,
+            cols: 0,
+            rows: 0,
+            tpw: 0,
+            tph: 0,
+            rays: RAY_BUDGET,
+            threads: 0,
+            one_shot: None,
+            star: false,
+            big_star: false,
+            super_star: false,
+            origin: None,
+            star_speed: None,
+            ramp: " .·:;+=*xX#%@█".chars().collect(),
+        }
+    }
+}
+
 pub(crate) fn parse_opt() -> Opt {
     let args: Vec<String> = env::args().skip(1).collect();
-    let mut o = Opt {
-        mode: Mode::Ascii,
-        funnel: FunnelMode::Current,
-        fps: 30.0,
-        zoom: 1.0,
-        speed: 1.0,
-        orbit: 0.0,
-        azi: 0.0,
-        tilt: CAM_TILT,
-        shift: 0.0,
-        color: true,
-        cols: 0,
-        rows: 0,
-        tpw: 0,
-        tph: 0,
-        rays: RAY_BUDGET,
-        threads: 0,
-        one_shot: None,
-        star: false,
-        big_star: false,
-        super_star: false,
-        origin: None,
-        star_speed: None,
-        ramp: " .·:;+=*xX#%@█".chars().collect(),
-    };
+    let mut o = Opt::default();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
