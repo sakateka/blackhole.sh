@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 /// Size of one character cell in device pixels, asked from the terminal with
-/// XTWINOPS `CSI 16 t` (reply `CSI 6 ; height ; width t`). Only sixel needs it.
+/// XTWINOPS `CSI 16 t` (reply `CSI 6 ; height ; width t`). Used by graphics modes.
 /// A terminal that does not answer gets the usual 10x20 guess.
 pub(crate) fn cell_pixels() -> (usize, usize) {
     use std::io::IsTerminal;

@@ -17,6 +17,7 @@ pub(crate) enum Mode {
     Ascii,
     Braille,
     Sixel,
+    Kitty,
 }
 
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -75,7 +76,7 @@ pub(crate) struct Opt {
     pub(crate) color: bool,
     pub(crate) cols: usize,
     pub(crate) rows: usize,
-    /// emit target in device pixels (sixel) or character sub-pixels (rest)
+    /// emit target in device pixels (sixel/kitty) or character sub-pixels (rest)
     pub(crate) tpw: usize,
     pub(crate) tph: usize,
     /// upper bound on rays cast per frame
@@ -166,8 +167,9 @@ pub(crate) fn parse_opt() -> Opt {
                     Some("ascii") | Some("text") => o.mode = Mode::Ascii,
                     Some("braille") | Some("bra") => o.mode = Mode::Braille,
                     Some("sixel") => o.mode = Mode::Sixel,
+                    Some("kitty") => o.mode = Mode::Kitty,
                     other => {
-                        eprintln!("unknown mode: {other:?} (use ascii|braille|sixel)");
+                        eprintln!("unknown mode: {other:?} (use ascii|braille|sixel|kitty)");
                         std::process::exit(2);
                     }
                 }
@@ -240,17 +242,20 @@ pub(crate) fn parse_opt() -> Opt {
     }
     o.cols = o.cols.clamp(20, 600);
     o.rows = o.rows.clamp(10, 300);
-    // ascii/braille draw one character per SUB_X x SUB_Y block of rays; sixel
-    // has no such grid - it paints device pixels, so the picture must be
-    // rendered at the real pixel size of cols x rows cells or it comes out a
-    // couple of times smaller than the window.
-    let (cw, ch) = if o.mode == Mode::Sixel {
+    // Graphics renderers use device pixels; text renderers reduce SUB_X x
+    // SUB_Y rays per cell. Kitty scales the ray grid into its placement, so
+    // render at that placement's aspect ratio, excluding the status row.
+    let (cw, ch) = if matches!(o.mode, Mode::Sixel | Mode::Kitty) {
         cell_pixels()
     } else {
         (SUB_X, SUB_Y)
     };
     o.tpw = o.cols * cw;
-    o.tph = o.rows * ch;
+    o.tph = if o.mode == Mode::Kitty {
+        (o.rows - 1) * ch
+    } else {
+        o.rows * ch
+    };
     o
 }
 
@@ -260,11 +265,13 @@ blackhole - a relativistic black hole for your terminal
 USAGE: blackhole [OPTIONS]
 
 MODES
-  -m, --mode ascii|braille|sixel   renderer (default: ascii)
+  -m, --mode ascii|braille|sixel|kitty   renderer (default: ascii)
       ascii   one character per block, truecolour ANSI
       braille higher apparent resolution via braille dots
       sixel   real graphics; the image is rendered at device-pixel size
               (the cell size is asked from the terminal via CSI 16 t)
+      kitty   full-colour graphics via the Kitty graphics protocol
+              (requires a compatible terminal; reserves a row for status)
 
 OPTIONS
       --fps <n>         frame rate (default: 30)

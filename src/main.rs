@@ -26,9 +26,9 @@ mod options;
 mod render;
 mod terminal;
 
-use display::{draw_into, Screen, StatusLine, StatusMetrics};
+use display::{draw_into, Screen, StatusLine, StatusMetrics, KITTY_DELETE_IMAGE};
 use matter::{glow_list, Stars};
-use options::parse_opt;
+use options::{parse_opt, Mode};
 use render::{render_frame, Frame, GeoCache};
 use terminal::{
     advance_orbit, is_alt_speed_reset, poll_key, step_speed, Key, RawTerm, ORBIT_MAX, ORBIT_STEP,
@@ -218,6 +218,9 @@ fn main() {
                 status_metrics.rearm(Instant::now());
             }
         }
+    }
+    if o.mode == Mode::Kitty {
+        print!("{KITTY_DELETE_IMAGE}");
     }
     print!("\x1b[0m\x1b[0m\x1b[?25h\x1b[?1049l");
     let _ = so.flush();

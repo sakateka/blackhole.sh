@@ -1,4 +1,4 @@
-//! ASCII, Braille and Sixel encoders plus incremental terminal output.
+//! ASCII, Braille, Sixel and Kitty encoders plus incremental terminal output.
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -711,6 +711,113 @@ pub(crate) fn write_row(out: &mut String, row: &[u8]) {
     }
 }
 
+/// Only release our image, leaving any other terminal graphics alone.
+pub(crate) const KITTY_DELETE_IMAGE: &str = "\x1b_Ga=d,d=I,i=1,q=2\x1b\\";
+
+/// Send the ray grid as RGB24 and let the terminal scale it to the available
+/// cells. Reusing the image id replaces the previous frame and its placements.
+/// Quiet mode prevents graphics replies from reaching the keyboard decoder;
+/// C=1 keeps placement from moving the cursor or scrolling the screen.
+fn draw_kitty(f: &Frame, cols: usize, rows: usize, out: &mut String) {
+    const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    // One RGB pixel is exactly one base64 quartet, with no padding. Encode
+    // directly into the output, at most 4096 payload bytes per APC sequence.
+    const PIXELS_PER_CHUNK: usize = 1024;
+
+    if f.w == 0 || f.h == 0 {
+        return;
+    }
+    debug_assert_eq!(f.px.len(), f.w * f.h);
+    for (i, pixels) in f.px.chunks(PIXELS_PER_CHUNK).enumerate() {
+        out.push_str("\x1b_G");
+        if i == 0 {
+            out.push_str("a=T,f=24,t=d,i=1,q=2,C=1,s=");
+            push_u32(out, f.w as u32);
+            out.push_str(",v=");
+            push_u32(out, f.h as u32);
+            out.push_str(",c=");
+            push_u32(out, cols.max(1) as u32);
+            out.push_str(",r=");
+            push_u32(out, rows.saturating_sub(1).max(1) as u32);
+            out.push(',');
+        }
+        let last = (i + 1) * PIXELS_PER_CHUNK >= f.px.len();
+        out.push_str(if last { "m=0;" } else { "m=1;" });
+        for p in pixels {
+            let [r, g, b] = p.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            for index in [
+                r >> 2,
+                (r & 3) << 4 | g >> 4,
+                (g & 15) << 2 | b >> 6,
+                b & 63,
+            ] {
+                out.push(BASE64[index as usize] as char);
+            }
+        }
+        out.push_str("\x1b\\");
+    }
+}
+
+#[cfg(test)]
+mod kitty_tests {
+    use super::draw_kitty;
+    use crate::render::Frame;
+
+    #[test]
+    fn kitty_encodes_rgb24_and_reserves_the_status_row() {
+        let frame = Frame {
+            w: 5,
+            h: 1,
+            px: vec![
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [-1.0, 2.0, 0.5],
+                [0.0; 3],
+            ],
+        };
+        let mut out = String::new();
+        draw_kitty(&frame, 80, 24, &mut out);
+        assert_eq!(
+            out,
+            "\x1b_Ga=T,f=24,t=d,i=1,q=2,C=1,s=5,v=1,c=80,r=23,m=0;\
+             /wAAAP8AAAD/AP+AAAAA\x1b\\"
+        );
+    }
+
+    #[test]
+    fn kitty_chunks_end_correctly_on_both_sides_of_the_payload_limit() {
+        for count in [1, 1023, 1024, 1025, 2048, 2049] {
+            let frame = Frame {
+                w: count,
+                h: 1,
+                px: vec![[1.0; 3]; count],
+            };
+            let mut out = String::new();
+            draw_kitty(&frame, 80, 24, &mut out);
+            let commands: Vec<_> = out.split_terminator("\x1b\\").collect();
+            assert_eq!(commands.len(), count.div_ceil(1024));
+            let mut total = 0;
+            for (i, command) in commands.iter().enumerate() {
+                let (header, payload) = command.split_once(';').unwrap();
+                assert!(header.ends_with(if i + 1 == commands.len() {
+                    "m=0"
+                } else {
+                    "m=1"
+                }));
+                if i > 0 {
+                    assert!(header.starts_with("\x1b_Gm="));
+                }
+                assert!(payload.len() <= 4096);
+                assert_eq!(payload.len() % 4, 0);
+                assert!(payload.bytes().all(|b| b == b'/'));
+                total += payload.len();
+            }
+            assert_eq!(total, count * 4);
+        }
+    }
+}
+
 pub(crate) fn draw_into(
     o: &Opt,
     f: &Frame,
@@ -722,6 +829,7 @@ pub(crate) fn draw_into(
         Mode::Ascii => draw_text::<false>(o, f, out, scr),
         Mode::Braille => draw_text::<true>(o, f, out, scr),
         Mode::Sixel => draw_sixel(o, f, out),
+        Mode::Kitty => draw_kitty(f, o.cols, o.rows, out),
     }
     if let Some(status) = status {
         draw_status(o, out, status);

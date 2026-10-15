@@ -2,6 +2,8 @@
 
 These instructions apply to every coding agent working in this repository.
 
+All commits MUST follow Conventional Commits (`type(scope): description`, with optional scope and `!` for breaking changes); no exceptions.
+
 ## Architecture
 
 - Keep the program shaped around the problem: explicit data, explicit ownership,
