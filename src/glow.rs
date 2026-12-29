@@ -25,8 +25,8 @@ const GLOW_SEG_HALF_MAX: f64 = 1.0;
 /// and the tail cutoff work on), the unit axis `u`, the length `dl` and the
 /// midpoint's squared radius `r2` for the cheap radial pre-reject, the
 /// transmittance that was in effect when it was traced, and the pixel it
-/// belongs to. `sub` is the 2x4x4 fast-field cell, filled after binning, so
-/// the per-frame replay does not redo three coordinate divisions. Everything
+/// belongs to. The 2x4x4 fast-field subcell is derived from `m` and the bin
+/// by `build_fast_arena`, rather than stored in every segment record. Everything
 /// a glow needs about the segment is already here, so
 /// the hot deposition loop is pure arithmetic: no square root, no division,
 /// no re-derivation of the axis from the endpoints.
@@ -46,7 +46,6 @@ pub(crate) struct Seg {
     pub(crate) r2: f32,
     pub(crate) tr: f32,
     pub(crate) px: u32,
-    pub(crate) sub: u8,
 }
 
 impl Seg {
@@ -77,7 +76,6 @@ impl Seg {
             r2: (rm * rm) as f32,
             tr: tr as f32,
             px: px as u32,
-            sub: 0,
         })
     }
 }
@@ -487,14 +485,6 @@ pub(crate) fn build_bins(
             cur[b] += 1;
         }
     }
-    // This is an I-frame-only pass. Cache the fast-field subcell while the
-    // segment arena is already hot; P-frames can then select it with one byte
-    // load instead of recomputing three bin-local coordinate divisions.
-    for b in 0..bin_off.len() - 1 {
-        for s in &mut segs[bin_off[b] as usize..bin_off[b + 1] as usize] {
-            s.sub = fast_subcell(s, b) as u8;
-        }
-    }
 }
 
 /// Copy only the metadata needed by the fast funnel replay into a compact,
@@ -513,8 +503,9 @@ pub(crate) fn build_fast_arena(
     for b in 0..bin_off.len() - 1 {
         let start = out.len();
         for s in &segs[bin_off[b] as usize..bin_off[b + 1] as usize] {
+            let sub = fast_subcell(s, b) as u32;
             out.push(FastSeg {
-                px_sub: (s.px << FAST_SUB_BITS) | s.sub as u32,
+                px_sub: (s.px << FAST_SUB_BITS) | sub,
                 weight: s.dl * s.tr,
             });
         }
